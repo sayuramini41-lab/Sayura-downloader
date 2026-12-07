@@ -4,8 +4,7 @@ Simple TikTok downloader web app for Vercel (static page + Python API using yt-d
 
 ## Structure
 - `public/index.html` - UI
-- `api/info.py` - video info (title, thumbnail)
-- `api/download.py` - streams the MP4 as a download
+- `app.py` - Flask app: `/api/info` (title, thumbnail) and `/api/download` (streams MP4)
 - `requirements.txt` - `yt-dlp`
 
 ## Deploy
