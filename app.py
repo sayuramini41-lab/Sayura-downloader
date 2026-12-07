@@ -166,32 +166,46 @@ def extract_photo(url: str, post_id: str):
     music = data.get("music") or {}
     author = data.get("author") or {}
 
-    # Some TikTok photo posts expose a downloadable slideshow/video stream
-    # alongside imagePost. Use it only when TikTok actually provides a URL.
-    video = data.get("video") or {}
-    video_url = video.get("playAddr") or video.get("downloadAddr") or video.get("play_addr")
-    if isinstance(video_url, dict):
-        video_url = video_url.get("urlList") or video_url.get("url_list")
-    if isinstance(video_url, list):
-        video_url = next((u for u in video_url if isinstance(u, str) and u.startswith("https://")), None)
-    if not (isinstance(video_url, str) and video_url.startswith("https://")):
-        video_url = None
-
-    # Fallback: ask yt-dlp whether TikTok exposes a video representation for
-    # the same post ID. This is optional; image downloading still works if not.
+    # Do not treat an arbitrary TikTok playAddr or yt-dlp's top-level `url`
+    # as a video: some photo posts expose an audio-only rendition there.
+    # Select only a format whose metadata confirms BOTH video and audio.
+    video_url = None
     video_headers = CDN_HEADERS
-    if not video_url:
-        try:
-            video_info = make_ydl().extract_info(
-                f"https://www.tiktok.com/@{safe(author.get('uniqueId'), 'user')}/video/{post_id}",
-                download=False,
+    try:
+        video_info = make_ydl().extract_info(
+            f"https://www.tiktok.com/@{safe(author.get('uniqueId'), 'user')}/video/{post_id}",
+            download=False,
+        )
+        formats = video_info.get("formats") or []
+        playable = [
+            f for f in formats
+            if isinstance(f.get("url"), str)
+            and f["url"].startswith("https://")
+            and f.get("vcodec") not in (None, "none")
+            and f.get("acodec") not in (None, "none")
+        ]
+        # Prefer broadly compatible MP4/H.264 formats, then higher quality.
+        def video_score(f):
+            ext = (f.get("ext") or "").lower()
+            vcodec = (f.get("vcodec") or "").lower()
+            return (
+                ext == "mp4",
+                vcodec.startswith(("h264", "avc")),
+                f.get("height") or 0,
+                f.get("tbr") or 0,
             )
-            candidate = video_info.get("url")
-            if isinstance(candidate, str) and candidate.startswith("https://"):
-                video_url = candidate
-                video_headers = video_info.get("http_headers") or CDN_HEADERS
-        except Exception:
-            pass
+
+        if playable:
+            chosen = max(playable, key=video_score)
+            video_url = chosen["url"]
+            video_headers = dict(video_info.get("http_headers") or {})
+            video_headers.update(chosen.get("http_headers") or {})
+            if not video_headers:
+                video_headers = CDN_HEADERS
+    except Exception:
+        # A photo download remains available even if TikTok exposes no
+        # combined audio+video rendition for this post.
+        pass
 
     return {
         "type": "photos",
