@@ -36,6 +36,8 @@ def is_tiktok(url: str) -> bool:
 
 
 FB_HOSTS = ("facebook.com", "fb.watch", "fb.com")
+FB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 
 def _host(url: str) -> str:
@@ -268,6 +270,70 @@ def extract_photo(url: str, post_id: str):
     }
 
 
+def _fb_cookie_header():
+    """Turn the FB_COOKIES Netscape file into a Cookie header (facebook.com only)."""
+    pairs = []
+    for line in os.environ.get("FB_COOKIES", "").splitlines():
+        parts = line.split("\t")
+        if line and not line.startswith("#") and len(parts) >= 7 and "facebook.com" in parts[0]:
+            pairs.append(f"{parts[5]}={parts[6]}")
+    return "; ".join(pairs)
+
+
+def fb_photo_post(url: str):
+    """Read a public Facebook photo page (yt-dlp has no Facebook photo extractor).
+
+    Uses the post's og:image. If that is missing, falls back to a few
+    scontent image URLs found in the page's embedded JSON.
+    """
+    headers = {"User-Agent": FB_UA, "Accept-Language": "en-US,en;q=0.9"}
+    cookie = _fb_cookie_header()
+    if cookie:
+        headers["Cookie"] = cookie
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
+            page = html.unescape(r.read(6 * 1024 * 1024).decode("utf-8", errors="replace"))
+    except Exception as exc:
+        raise UserError(f"Could not read the Facebook page: {str(exc)[:160]}")
+
+    def meta(prop):
+        m = re.search(r'<meta[^>]+property=["\']' + re.escape(prop) + r'["\'][^>]*content=["\']([^"\']+)["\']', page)
+        return html.unescape(m.group(1)) if m else None
+
+    og = meta("og:image")
+    if og:
+        images = [og]
+    else:
+        seen, images = set(), []
+        for raw in re.findall(r'https:(?:\\/|/){2}scontent[^"\s<>]+', page):
+            u = raw.replace("\\/", "/")
+            if not re.search(r"\.(jpg|jpeg|png|webp)\b", u):
+                continue
+            key = u.split("?")[0]
+            if key not in seen:
+                seen.add(key)
+                images.append(u)
+            if len(images) >= 4:
+                break
+    if not images:
+        raise UserError("Facebook photo not found. It may be private, or it needs FB_COOKIES (see README).")
+
+    m = re.search(r"(\d{6,})", url)
+    return {
+        "type": "photos",
+        "id": m.group(1) if m else "fb",
+        "ydl": None,
+        "title": meta("og:title") or "Facebook photo",
+        "uploader": "facebook",
+        "images": images,
+        "audio_url": None,
+        "audio_title": "song",
+        "video_url": None,
+        "video_headers": CDN_HEADERS,
+        "image_headers": {"User-Agent": FB_UA, "Referer": "https://www.facebook.com/"},
+    }
+
+
 def extract_video(url: str):
     fb = is_facebook(url)
     name, env_name = ("Facebook", "FB_COOKIES") if fb else ("TikTok", "TIKTOK_COOKIES")
@@ -277,6 +343,8 @@ def extract_video(url: str):
     except DownloadError as exc:
         msg = str(exc)
         low = msg.lower()
+        if fb and "no video" in low:
+            return fb_photo_post(url)
         if "log in" in low or "login" in low or "comfortable" in low:
             raise UserError(
                 f"{name} needs a logged-in session for this post. Add your {name} "
@@ -565,6 +633,7 @@ def download():
     # ---- photos
     if post["type"] == "photos":
         images = post["images"]
+        img_headers = post.get("image_headers") or CDN_HEADERS
         if kind == "video":
             # Prefer a real video rendition if TikTok exposes one. For a
             # single-photo post without a native video stream, create an MP4
@@ -580,13 +649,13 @@ def download():
             if not 0 <= i < len(images):
                 raise UserError("Photo number out of range")
             ext = image_ext(images[i])
-            return stream_response(images[i], CDN_HEADERS, f"{base}_{i + 1:02d}.{ext}",
+            return stream_response(images[i], img_headers, f"{base}_{i + 1:02d}.{ext}",
                                    "image/jpeg" if ext == "jpg" else "image/webp")
         if kind == "zip":
             buf = io.BytesIO()
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
                 for i, u in enumerate(images):
-                    req = urllib.request.Request(u, headers=CDN_HEADERS)
+                    req = urllib.request.Request(u, headers=img_headers)
                     with urllib.request.urlopen(req, timeout=25) as r:
                         z.writestr(f"{base}_{i + 1:02d}.{image_ext(u)}", r.read())
             resp = Response(buf.getvalue(), mimetype="application/zip")
