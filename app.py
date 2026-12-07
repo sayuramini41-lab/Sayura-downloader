@@ -35,6 +35,25 @@ def is_tiktok(url: str) -> bool:
     return host == "tiktok.com" or host.endswith(".tiktok.com")
 
 
+FB_HOSTS = ("facebook.com", "fb.watch", "fb.com")
+
+
+def _host(url: str) -> str:
+    try:
+        return (urlparse(url).hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def is_facebook(url: str) -> bool:
+    h = _host(url)
+    return any(h == d or h.endswith("." + d) for d in FB_HOSTS)
+
+
+def is_supported(url: str) -> bool:
+    return is_tiktok(url) or is_facebook(url)
+
+
 def safe(text, default="tiktok"):
     return re.sub(r"[^A-Za-z0-9_.-]", "_", str(text or default))[:60] or default
 
@@ -53,35 +72,34 @@ def resolve(url: str) -> str:
     return url
 
 
-_COOKIE_FILE = None
+_COOKIE_FILES = {}
 
 
-def cookie_file():
-    """Write the TIKTOK_COOKIES env var (Netscape cookies.txt text) to /tmp once.
+def cookie_file(env_name="TIKTOK_COOKIES"):
+    """Write a Netscape cookies.txt from a Vercel env var to /tmp (once per var).
 
-    Lets the server use the owner's logged-in session for age-restricted or
-    "log in to view" posts. Nothing is hard-coded; the value lives in Vercel.
+    TIKTOK_COOKIES for TikTok, FB_COOKIES for Facebook. Nothing is hard-coded.
     """
-    global _COOKIE_FILE
-    raw = os.environ.get("TIKTOK_COOKIES", "").strip()
+    raw = os.environ.get(env_name, "").strip()
     if not raw:
         return None
-    if _COOKIE_FILE is None or not os.path.isfile(_COOKIE_FILE):
-        fd, path = tempfile.mkstemp(prefix="tt_cookies_", suffix=".txt", dir="/tmp")
+    path = _COOKIE_FILES.get(env_name)
+    if not path or not os.path.isfile(path):
+        fd, path = tempfile.mkstemp(prefix="cookies_", suffix=".txt", dir="/tmp")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(raw + "\n")
-        _COOKIE_FILE = path
-    return _COOKIE_FILE
+        _COOKIE_FILES[env_name] = path
+    return path
 
 
-def make_ydl():
+def make_ydl(env_name="TIKTOK_COOKIES"):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 15,
     }
-    cf = cookie_file()
+    cf = cookie_file(env_name)
     if cf:
         opts["cookiefile"] = cf
     return YoutubeDL(opts)
@@ -251,7 +269,9 @@ def extract_photo(url: str, post_id: str):
 
 
 def extract_video(url: str):
-    ydl = make_ydl()
+    fb = is_facebook(url)
+    name, env_name = ("Facebook", "FB_COOKIES") if fb else ("TikTok", "TIKTOK_COOKIES")
+    ydl = make_ydl(env_name)
     try:
         info = ydl.extract_info(url, download=False)
     except DownloadError as exc:
@@ -259,11 +279,11 @@ def extract_video(url: str):
         low = msg.lower()
         if "log in" in low or "login" in low or "comfortable" in low:
             raise UserError(
-                "TikTok needs a logged-in session for this post. Add your TikTok "
-                "cookies as the TIKTOK_COOKIES env var in Vercel and redeploy (see README)."
+                f"{name} needs a logged-in session for this post. Add your {name} "
+                f"cookies as the {env_name} env var in Vercel and redeploy (see README)."
             )
         if "blocked" in low:
-            raise UserError("TikTok blocked this server's IP for this post. Try again later.")
+            raise UserError(f"{name} blocked this server's IP for this post. Try again later.")
         raise UserError(msg.split("\n")[0][:250])
     return {
         "type": "video",
@@ -285,7 +305,7 @@ def get_post(url: str):
         return hit[1]
 
     final = resolve(url)
-    m = re.search(r"/photo/(\d+)", urlparse(final).path)
+    m = re.search(r"/photo/(\d+)", urlparse(final).path) if is_tiktok(final) else None
     post = extract_photo(final.split("?")[0], m.group(1)) if m else extract_video(final)
 
     if len(_CACHE) > 32:
@@ -479,8 +499,8 @@ def generated_photo_video_response(post, filename):
 # ------------------------------------------------------------------- routes
 def get_url_arg():
     url = request.args.get("url", "").strip()
-    if not is_tiktok(url):
-        raise UserError("Please give a valid TikTok link")
+    if not is_supported(url):
+        raise UserError("Please give a valid TikTok or Facebook link")
     return url
 
 

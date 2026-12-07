@@ -3,7 +3,7 @@
 TikTok downloader web app for Vercel (static page + Flask API using yt-dlp).
 
 ## Features
-- Videos: choose quality, with or without watermark (when TikTok offers both)
+- Videos from TikTok and Facebook: choose quality, with or without watermark (TikTok only)
 - Photo posts: save each photo or all as ZIP
 - Download the song (audio) of a video or photo post
 
@@ -27,3 +27,6 @@ Some posts say "log in for access". On Vercel, add an env var:
 - Value: the full contents of a Netscape-format `cookies.txt` exported from a browser where you are logged into TikTok (e.g. "Get cookies.txt LOCALLY" extension). Use only your own account.
 
 Then redeploy.
+
+### Facebook login-only posts
+Same as above, but use the env var `FB_COOKIES` with cookies exported while logged into Facebook.
