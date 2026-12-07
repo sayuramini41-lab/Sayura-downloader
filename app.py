@@ -425,7 +425,8 @@ def extract_video(url: str):
         if any(k in low for k in ("log in", "login", "sign in", "comfortable", "not a bot")):
             raise UserError(
                 f"{name} needs a logged-in session for this post. Add your {name} "
-                f"cookies as the {env_name} env var in Vercel and redeploy (see README)."
+                f"cookies as the {env_name} env var in Vercel and redeploy (see README). "
+                f"[yt-dlp said: {msg.splitlines()[0][:220]}]"
             )
         if "blocked" in low:
             raise UserError(f"{name} blocked this server's IP for this post. Try again later.")
