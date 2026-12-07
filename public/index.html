@@ -33,6 +33,7 @@
   .grid a { display: block; text-align: center; font-size: .85rem; margin-top: 4px; color: inherit; }
   .note { font-size: .85rem; opacity: .7; }
   small { opacity: .7; }
+  .desc { white-space: pre-wrap; line-height: 1.5; margin: 10px 0; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -152,8 +153,9 @@ function photoCard(d) {
   // share sheet: download the available video rendition or the still image.
   if (d.images.length === 1) {
     card.append(...header(d, '1 photo'));
+    if (d.description) card.append(el('p', { class: 'desc', text: d.description }));
     card.append(el('img', {
-      class: 'preview', src: d.images[0], referrerpolicy: 'no-referrer', alt: 'TikTok photo'
+      class: 'preview', src: d.images[0], referrerpolicy: 'no-referrer', alt: 'Photo'
     }));
     const videoButton = d.has_video
       ? el('a', { class: 'btn', href: api('video'), text: 'Download video' })
@@ -163,12 +165,13 @@ function photoCard(d) {
       el('a', { class: 'btn secondary', href: api('image', { i: 0 }), text: 'Download image' })
     ));
     if (!d.has_video) {
-      card.append(el('div', { class: 'note', text: 'TikTok did not provide a video version for this post. The original image is available.' }));
+      card.append(el('div', { class: 'note', text: 'No video version is available for this post. The original image is available.' }));
     }
     return card;
   }
 
   card.append(...header(d, d.images.length + ' photos'));
+  if (d.description) card.append(el('p', { class: 'desc', text: d.description }));
   card.append(el('div', { class: 'row' },
     el('a', { class: 'btn', href: api('zip'), text: 'Download all (ZIP)' }),
     songButton(d)));

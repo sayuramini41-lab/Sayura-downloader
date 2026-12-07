@@ -261,6 +261,7 @@ def extract_photo(url: str, post_id: str):
         "id": post_id,
         "ydl": make_ydl(),
         "title": data.get("desc") or "Photo post",
+        "description": data.get("desc") or "",
         "uploader": author.get("uniqueId") or author.get("nickname") or "tiktok",
         "images": images,
         "audio_url": music.get("playUrl") or None,
@@ -314,9 +315,9 @@ def fb_photo_post(url: str):
             except Exception as exc:
                 last_error = str(exc)[:160]
                 continue
-            images, meta_title = _fb_images(page)
+            images, meta_title, meta_desc = _fb_images(page)
             if images:
-                return _fb_post(url, images, meta_title)
+                return _fb_post(url, images, meta_title, meta_desc)
             last_error = "page had no photo"
     raise UserError(
         f"Could not read the Facebook photo ({last_error}). It may be private, "
@@ -325,13 +326,15 @@ def fb_photo_post(url: str):
 
 
 def _fb_images(page: str):
+    """Return (images, title, description) from a Facebook post page."""
     def meta(prop):
         m = re.search(r'<meta[^>]+property=["\']' + re.escape(prop) + r'["\'][^>]*content=["\']([^"\']+)["\']', page)
         return html.unescape(m.group(1)) if m else None
 
+    title, desc = meta("og:title"), meta("og:description")
     og = meta("og:image")
     if og:
-        return [og], meta("og:title")
+        return [og], title, desc
     seen, images = set(), []
     for raw in re.findall(r'https:(?:\\/|/){2}scontent[^"\s<>]+', page):
         u = raw.replace("\\/", "/")
@@ -343,16 +346,16 @@ def _fb_images(page: str):
             images.append(u)
         if len(images) >= 4:
             break
-    return images, meta("og:title")
+    return images, title, desc
 
-
-def _fb_post(url, images, title):
+def _fb_post(url, images, title, description=None):
     m = re.search(r"(\d{6,})", url)
     return {
         "type": "photos",
         "id": m.group(1) if m else "fb",
         "ydl": None,
         "title": title or "Facebook photo",
+        "description": description or "",
         "uploader": "facebook",
         "images": images,
         "audio_url": None,
@@ -620,6 +623,7 @@ def info():
             uploader=post["uploader"],
             images=post["images"],
             has_audio=bool(post["audio_url"]),
+            description=post.get("description") or "",
             audio_title=post["audio_title"],
             has_video=bool(post.get("video_url") or (len(post.get("images") or []) == 1 and post.get("audio_url"))),
             video_mode="native" if post.get("video_url") else ("photo_audio" if len(post.get("images") or []) == 1 and post.get("audio_url") else "unavailable"),
@@ -672,6 +676,13 @@ def download():
                     f"{base}.mp4", "video/mp4"
                 )
             return generated_photo_video_response(post, f"{base}.mp4")
+        if kind == "text":
+            body = (post.get("description") or "").encode("utf-8")
+            if not body:
+                raise UserError("This post has no caption text")
+            resp = Response(body, mimetype="text/plain; charset=utf-8")
+            resp.headers["Content-Disposition"] = f'attachment; filename="{base}.txt"'
+            return resp
         if kind == "image":
             i = int(request.args.get("i", "0"))
             if not 0 <= i < len(images):
