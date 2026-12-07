@@ -5,6 +5,9 @@ import re
 import time
 import urllib.request
 import zipfile
+import os
+import subprocess
+import tempfile
 from urllib.parse import parse_qs, urlparse, unquote
 
 from flask import Flask, Response, jsonify, request
@@ -336,6 +339,105 @@ def image_ext(url):
     return "jpg" if ("jpeg" in url or ".jpg" in url) else "webp"
 
 
+def fetch_to_file(media_url, headers, target, max_bytes):
+    """Download one extracted TikTok CDN asset to a temporary file."""
+    req = urllib.request.Request(media_url, headers=headers)
+    total = 0
+    with urllib.request.urlopen(req, timeout=20) as upstream, open(target, "wb") as out:
+        while True:
+            chunk = upstream.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise UserError("Media asset is too large to convert on this server")
+            out.write(chunk)
+    if total == 0:
+        raise UserError("TikTok returned an empty media file")
+    return total
+
+
+def generated_photo_video_response(post, filename):
+    """Build a one-photo TikTok post as MP4 using its original photo and song.
+
+    This is a local conversion: image + TikTok CDN audio are combined with
+    the ffmpeg binary bundled by imageio-ffmpeg. No third-party downloader API
+    is used. The output is streamed from /tmp and removed after the response.
+    """
+    if not post.get("images"):
+        raise UserError("No photo is available for video creation")
+    if not post.get("audio_url"):
+        raise UserError("This photo post has no accessible song, so an MP4 cannot be created")
+    if len(post["images"]) != 1:
+        raise UserError("Video creation is currently supported for single-photo posts")
+
+    try:
+        import imageio_ffmpeg
+    except ImportError:
+        raise UserError("Video converter is not installed. Redeploy after updating requirements.txt")
+
+    temp_dir = tempfile.mkdtemp(prefix="sayura_", dir="/tmp")
+    image_path = os.path.join(temp_dir, "photo_input")
+    audio_path = os.path.join(temp_dir, "song_input")
+    output_path = os.path.join(temp_dir, "sayura_output.mp4")
+
+    try:
+        fetch_to_file(post["images"][0], CDN_HEADERS, image_path, 20 * 1024 * 1024)
+        fetch_to_file(post["audio_url"], CDN_HEADERS, audio_path, 35 * 1024 * 1024)
+
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        command = [
+            ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+            "-loop", "1", "-framerate", "24", "-i", image_path,
+            "-i", audio_path,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-vf", "scale='min(1080,iw)':-2,format=yuv420p",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "27",
+            "-tune", "stillimage", "-c:a", "aac", "-b:a", "128k",
+            "-shortest", "-t", "60", "-movflags", "+faststart",
+            output_path,
+        ]
+        run = subprocess.run(command, capture_output=True, text=True, timeout=55)
+        if run.returncode != 0 or not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+            detail = (run.stderr or "FFmpeg could not create the MP4")[-500:]
+            raise UserError("Could not create slideshow video: " + detail)
+    except subprocess.TimeoutExpired:
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise UserError("Video conversion took too long on the server. Try a shorter song")
+    except UserError:
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise
+    except Exception as exc:
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        raise UserError("Video creation failed: " + str(exc)[:180])
+
+    file_size = os.path.getsize(output_path)
+
+    def generate():
+        try:
+            with open(output_path, "rb") as media:
+                while True:
+                    chunk = media.read(64 * 1024)
+                    if not chunk:
+                        break
+                    yield chunk
+        finally:
+            try:
+                import shutil
+                shutil.rmtree(temp_dir, ignore_errors=True)
+            except Exception:
+                pass
+
+    response = Response(generate(), mimetype="video/mp4")
+    response.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response.headers["Content-Length"] = str(file_size)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 # ------------------------------------------------------------------- routes
 def get_url_arg():
     url = request.args.get("url", "").strip()
@@ -365,7 +467,8 @@ def info():
             images=post["images"],
             has_audio=bool(post["audio_url"]),
             audio_title=post["audio_title"],
-            has_video=bool(post.get("video_url")),
+            has_video=bool(post.get("video_url") or (len(post.get("images") or []) == 1 and post.get("audio_url"))),
+            video_mode="native" if post.get("video_url") else ("photo_audio" if len(post.get("images") or []) == 1 and post.get("audio_url") else "unavailable"),
         )
     data = post["info"]
     return jsonify(
@@ -405,12 +508,15 @@ def download():
     if post["type"] == "photos":
         images = post["images"]
         if kind == "video":
-            if not post.get("video_url"):
-                raise UserError("TikTok did not provide a downloadable video version for this photo post")
-            return stream_response(
-                post["video_url"], post.get("video_headers") or CDN_HEADERS,
-                f"{base}.mp4", "video/mp4"
-            )
+            # Prefer a real video rendition if TikTok exposes one. For a
+            # single-photo post without a native video stream, create an MP4
+            # locally from the original image and the post's own soundtrack.
+            if post.get("video_url"):
+                return stream_response(
+                    post["video_url"], post.get("video_headers") or CDN_HEADERS,
+                    f"{base}.mp4", "video/mp4"
+                )
+            return generated_photo_video_response(post, f"{base}.mp4")
         if kind == "image":
             i = int(request.args.get("i", "0"))
             if not 0 <= i < len(images):
