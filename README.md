@@ -34,3 +34,6 @@ Same as above, but use the env var `FB_COOKIES` with cookies exported while logg
 ### YouTube
 Add the env var `YT_COOKIES` (Netscape cookies.txt from a logged-in YouTube session) when YouTube asks you to sign in or says "not a bot".
 YouTube downloads here are progressive streams only (video and audio together), so the top quality is usually 360p or 720p.
+
+### Proxy (optional)
+If YouTube or others block the Vercel server, set `PROXY_URL` (e.g. `http://user:pass@host:port` from a residential proxy provider). All requests from the app go through it, including media downloads.

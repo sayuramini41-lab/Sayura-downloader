@@ -21,6 +21,19 @@ UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
 CDN_HEADERS = {"User-Agent": UA, "Referer": "https://www.tiktok.com/"}
 SHORT_HOSTS = ("vm.tiktok.com", "vt.tiktok.com")
 
+# Optional outbound proxy (e.g. a residential proxy) for every request this app makes.
+# Format: http://user:pass@host:port
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+_OPENER = (urllib.request.build_opener(
+    urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL}))
+    if PROXY_URL else None)
+
+
+def _urlopen(req, timeout=20):
+    if _OPENER:
+        return _OPENER.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
 
 class UserError(Exception):
     pass
@@ -77,7 +90,7 @@ def resolve(url: str) -> str:
     if host in SHORT_HOSTS or (host.endswith("tiktok.com") and p.path.startswith("/t/")):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=15) as r:
+            with _urlopen(req, timeout=15) as r:
                 return r.geturl()
         except Exception:
             return url
@@ -114,6 +127,8 @@ def make_ydl(env_name="TIKTOK_COOKIES", extra=None):
     cf = cookie_file(env_name)
     if cf:
         opts["cookiefile"] = cf
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
     if extra:
         opts.update(extra)
     return YoutubeDL(opts)
@@ -196,7 +211,7 @@ def extract_photo(url: str, post_id: str):
         "Accept-Language": "en-US,en;q=0.9",
     })
     try:
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with _urlopen(req, timeout=20) as response:
             page = response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
     except Exception as exc:
         raise UserError(f"Could not read TikTok photo page: {str(exc)[:160]}")
@@ -322,7 +337,7 @@ def fb_photo_post(url: str):
             if cookie:
                 headers["Cookie"] = cookie
             try:
-                with urllib.request.urlopen(urllib.request.Request(target, headers=headers), timeout=20) as r:
+                with _urlopen(urllib.request.Request(target, headers=headers), timeout=20) as r:
                     page = html.unescape(r.read(6 * 1024 * 1024).decode("utf-8", errors="replace"))
             except Exception as exc:
                 last_error = str(exc)[:160]
@@ -490,7 +505,7 @@ def audio_format(info):
 
 # ---------------------------------------------------------------- streaming
 def stream_response(media_url, headers, filename, mimetype):
-    upstream = urllib.request.urlopen(
+    upstream = _urlopen(
         urllib.request.Request(media_url, headers=headers), timeout=25)
 
     def gen():
@@ -535,7 +550,7 @@ def fetch_to_file(media_url, headers, target, max_bytes):
     """Download one extracted TikTok CDN asset to a temporary file."""
     req = urllib.request.Request(media_url, headers=headers)
     total = 0
-    with urllib.request.urlopen(req, timeout=20) as upstream, open(target, "wb") as out:
+    with _urlopen(req, timeout=20) as upstream, open(target, "wb") as out:
         while True:
             chunk = upstream.read(64 * 1024)
             if not chunk:
@@ -730,7 +745,7 @@ def download():
             with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
                 for i, u in enumerate(images):
                     req = urllib.request.Request(u, headers=img_headers)
-                    with urllib.request.urlopen(req, timeout=25) as r:
+                    with _urlopen(req, timeout=25) as r:
                         z.writestr(f"{base}_{i + 1:02d}.{image_ext(u)}", r.read())
             resp = Response(buf.getvalue(), mimetype="application/zip")
             resp.headers["Content-Disposition"] = f'attachment; filename="{base}.zip"'
