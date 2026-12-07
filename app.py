@@ -120,9 +120,11 @@ def make_ydl(env_name="TIKTOK_COOKIES", extra=None):
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "socket_timeout": 15,
+        "socket_timeout": 20,
     }
-    cf = cookie_file(env_name)
+    # YouTube deliberately runs without cookies. TikTok/Facebook may still
+    # use their own optional cookie environment variables when configured.
+    cf = cookie_file(env_name) if env_name else None
     if cf:
         opts["cookiefile"] = cf
     if PROXY_URL:
@@ -409,12 +411,17 @@ def _fb_post(url, images, title, description=None):
 def extract_video(url: str):
     fb = is_facebook(url)
     if is_youtube(url):
-        name, env_name = "YouTube", "YT_COOKIES"
+        name, env_name = "YouTube", None
     elif fb:
         name, env_name = "Facebook", "FB_COOKIES"
     else:
         name, env_name = "TikTok", "TIKTOK_COOKIES"
-    ydl = make_ydl(env_name)
+    ydl_options = None
+    if is_youtube(url):
+        # Select a single progressive stream (audio + video together). This
+        # avoids returning a video-only DASH stream that would have no sound.
+        ydl_options = {"format": "best[acodec!=none][vcodec!=none]/best"}
+    ydl = make_ydl(env_name, extra=ydl_options)
     try:
         info = ydl.extract_info(url, download=False)
     except DownloadError as exc:
@@ -423,6 +430,12 @@ def extract_video(url: str):
         if fb and "no video" in low:
             return fb_photo_post(url)
         if any(k in low for k in ("log in", "login", "sign in", "comfortable", "not a bot")):
+            if name == "YouTube":
+                raise UserError(
+                    "YouTube did not allow this request without signing in. "
+                    "This API does not use YouTube cookies; try a public video "
+                    "that is available without an account."
+                )
             raise UserError(
                 f"{name} needs a logged-in session for this post. Add your {name} "
                 f"cookies as the {env_name} env var in Vercel and redeploy (see README). "
@@ -648,7 +661,7 @@ def generated_photo_video_response(post, filename):
 def get_url_arg():
     url = request.args.get("url", "").strip()
     if not is_supported(url):
-        raise UserError("Please give a valid TikTok or Facebook link")
+        raise UserError("Please give a valid TikTok, Facebook or YouTube link")
     return url
 
 
@@ -664,7 +677,8 @@ def handle_error(e):
 
 @app.get("/api/info")
 def info():
-    post = get_post(get_url_arg())
+    url = get_url_arg()
+    post = get_post(url)
     if post["type"] == "photos":
         return jsonify(
             type="photos",
