@@ -1,9 +1,11 @@
+import html
 import io
+import json
 import re
 import time
 import urllib.request
 import zipfile
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, unquote
 
 from flask import Flask, Response, jsonify, request
 from yt_dlp import YoutubeDL
@@ -57,34 +59,116 @@ def make_ydl():
 
 
 # ------------------------------------------------------------- extraction
-def extract_photo(url: str, post_id: str):
-    ydl = make_ydl()
-    ie = ydl.get_info_extractor("TikTok")
-    ie.initialize()
-    data, status = ie._extract_web_data_and_status(url, post_id)
-    if status == 10204:
-        raise UserError("TikTok blocked this server's IP address for this post")
-    if status in (10216, 10222):
-        raise UserError("This post is private")
-    if not data or status != 0:
-        raise UserError(f"Photo post not available (status {status})")
+def _walk_dicts(value):
+    """Yield nested dictionaries from TikTok's page JSON."""
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
 
+
+def _photo_item_from_page(page: str, post_id: str):
+    """Find the public photo-post item embedded in TikTok's page JSON."""
+    page = html.unescape(page)
+    candidates = []
+
+    # TikTok has used these script containers for its server-rendered state.
+    patterns = (
+        r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
+        r'<script[^>]+id=["\']SIGI_STATE["\'][^>]*>(.*?)</script>',
+        r'<script[^>]+id=["\']RENDER_DATA["\'][^>]*>(.*?)</script>',
+    )
+    for pattern in patterns:
+        for raw in re.findall(pattern, page, flags=re.I | re.S):
+            raw = unquote(raw.strip())
+            try:
+                candidates.append(json.loads(raw))
+            except Exception:
+                pass
+
+    # Fallback: inspect JSON-looking script bodies without evaluating JavaScript.
+    if not candidates:
+        for raw in re.findall(r'<script[^>]*>(.*?)</script>', page, flags=re.I | re.S):
+            raw = raw.strip()
+            if raw.startswith('{') and ('imagePost' in raw or 'itemStruct' in raw):
+                try:
+                    candidates.append(json.loads(raw))
+                except Exception:
+                    pass
+
+    for root in candidates:
+        for item in _walk_dicts(root):
+            if str(item.get('id') or item.get('aweme_id') or '') != str(post_id):
+                continue
+            image_post = item.get('imagePost') or item.get('image_post')
+            if isinstance(image_post, dict) and isinstance(image_post.get('images'), list):
+                return item
+
+    # Some page payloads omit the post id on the nested item; accept only a
+    # unique imagePost object from the page to avoid selecting unrelated media.
+    found = []
+    for root in candidates:
+        for item in _walk_dicts(root):
+            image_post = item.get('imagePost') or item.get('image_post')
+            if isinstance(image_post, dict) and isinstance(image_post.get('images'), list):
+                found.append(item)
+    return found[0] if len(found) == 1 else None
+
+
+def extract_photo(url: str, post_id: str):
+    """Extract public carousel images from TikTok's server-rendered page data.
+
+    yt-dlp currently treats /photo/ links as unsupported; its private
+    _extract_web_data_and_status method is intentionally not used here.
+    """
+    # TikTok's photo route is not matched by yt-dlp. Its /video/ page for the
+    # same post ID can expose the public item JSON, including imagePost.images.
+    page_url = re.sub(r"/photo/\d+", f"/video/{post_id}", urlparse(url).path)
+    page_url = "https://www.tiktok.com" + page_url
+    req = urllib.request.Request(page_url, headers={
+        "User-Agent": UA,
+        "Referer": "https://www.tiktok.com/",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            page = response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
+    except Exception as exc:
+        raise UserError(f"Could not read TikTok photo page: {str(exc)[:160]}")
+
+    data = _photo_item_from_page(page, post_id)
+    if not data:
+        raise UserError(
+            "TikTok did not expose photo data for this post. It may be private, "
+            "region-restricted, unavailable, or TikTok may have changed its page format."
+        )
+
+    image_post = data.get("imagePost") or data.get("image_post") or {}
     images = []
-    for im in (data.get("imagePost") or {}).get("images") or []:
+    for im in image_post.get("images") or []:
         urls = ((im.get("imageURL") or {}).get("urlList")) or []
-        # jpeg opens everywhere, webp is the fallback
-        pick = next((u for u in urls if "jpeg" in u or ".jpg" in u), urls[0] if urls else None)
+        if not urls:
+            urls = im.get("displayImage") or []
+        if isinstance(urls, str):
+            urls = [urls]
+        pick = next((u for u in urls if isinstance(u, str) and ("jpeg" in u or ".jpg" in u)), None)
+        pick = pick or next((u for u in urls if isinstance(u, str) and u.startswith("https://")), None)
         if pick:
             images.append(pick)
+
     if not images:
-        raise UserError("No photos found in this post")
+        raise UserError("TikTok page was found, but it contained no downloadable photo URLs")
 
     music = data.get("music") or {}
     author = data.get("author") or {}
     return {
         "type": "photos",
         "id": post_id,
-        "ydl": ydl,
+        "ydl": make_ydl(),
         "title": data.get("desc") or "Photo post",
         "uploader": author.get("uniqueId") or author.get("nickname") or "tiktok",
         "images": images,
