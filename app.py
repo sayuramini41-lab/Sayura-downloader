@@ -283,47 +283,76 @@ def _fb_cookie_header():
 def fb_photo_post(url: str):
     """Read a public Facebook photo page (yt-dlp has no Facebook photo extractor).
 
-    Uses the post's og:image. If that is missing, falls back to a few
-    scontent image URLs found in the page's embedded JSON.
+    Tries desktop and mobile hosts/user agents with browser-like headers, since
+    Facebook rejects some plain requests with HTTP 400. Uses the post's
+    og:image; falls back to a few scontent image URLs in the page JSON.
     """
-    headers = {"User-Agent": FB_UA, "Accept-Language": "en-US,en;q=0.9"}
+    mobile_ua = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
+    hosts = [url]
+    if "://www.facebook.com" in url:
+        hosts.append(url.replace("://www.facebook.com", "://m.facebook.com", 1))
     cookie = _fb_cookie_header()
-    if cookie:
-        headers["Cookie"] = cookie
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
-            page = html.unescape(r.read(6 * 1024 * 1024).decode("utf-8", errors="replace"))
-    except Exception as exc:
-        raise UserError(f"Could not read the Facebook page: {str(exc)[:160]}")
 
+    last_error = "unknown error"
+    for target in hosts:
+        for ua in (FB_UA, mobile_ua):
+            headers = {
+                "User-Agent": ua,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "none",
+                "Upgrade-Insecure-Requests": "1",
+            }
+            if cookie:
+                headers["Cookie"] = cookie
+            try:
+                with urllib.request.urlopen(urllib.request.Request(target, headers=headers), timeout=20) as r:
+                    page = html.unescape(r.read(6 * 1024 * 1024).decode("utf-8", errors="replace"))
+            except Exception as exc:
+                last_error = str(exc)[:160]
+                continue
+            images, meta_title = _fb_images(page)
+            if images:
+                return _fb_post(url, images, meta_title)
+            last_error = "page had no photo"
+    raise UserError(
+        f"Could not read the Facebook photo ({last_error}). It may be private, "
+        "or Facebook is blocking the server. Adding FB_COOKIES may help (see README)."
+    )
+
+
+def _fb_images(page: str):
     def meta(prop):
         m = re.search(r'<meta[^>]+property=["\']' + re.escape(prop) + r'["\'][^>]*content=["\']([^"\']+)["\']', page)
         return html.unescape(m.group(1)) if m else None
 
     og = meta("og:image")
     if og:
-        images = [og]
-    else:
-        seen, images = set(), []
-        for raw in re.findall(r'https:(?:\\/|/){2}scontent[^"\s<>]+', page):
-            u = raw.replace("\\/", "/")
-            if not re.search(r"\.(jpg|jpeg|png|webp)\b", u):
-                continue
-            key = u.split("?")[0]
-            if key not in seen:
-                seen.add(key)
-                images.append(u)
-            if len(images) >= 4:
-                break
-    if not images:
-        raise UserError("Facebook photo not found. It may be private, or it needs FB_COOKIES (see README).")
+        return [og], meta("og:title")
+    seen, images = set(), []
+    for raw in re.findall(r'https:(?:\\/|/){2}scontent[^"\s<>]+', page):
+        u = raw.replace("\\/", "/")
+        if not re.search(r"\.(jpg|jpeg|png|webp)\b", u):
+            continue
+        key = u.split("?")[0]
+        if key not in seen:
+            seen.add(key)
+            images.append(u)
+        if len(images) >= 4:
+            break
+    return images, meta("og:title")
 
+
+def _fb_post(url, images, title):
     m = re.search(r"(\d{6,})", url)
     return {
         "type": "photos",
         "id": m.group(1) if m else "fb",
         "ydl": None,
-        "title": meta("og:title") or "Facebook photo",
+        "title": title or "Facebook photo",
         "uploader": "facebook",
         "images": images,
         "audio_url": None,
@@ -332,7 +361,6 @@ def fb_photo_post(url: str):
         "video_headers": CDN_HEADERS,
         "image_headers": {"User-Agent": FB_UA, "Referer": "https://www.facebook.com/"},
     }
-
 
 def extract_video(url: str):
     fb = is_facebook(url)
