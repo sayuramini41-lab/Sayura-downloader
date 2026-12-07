@@ -53,6 +53,8 @@ def is_facebook(url: str) -> bool:
 
 
 YT_HOSTS = ("youtube.com", "youtu.be")
+# Mobile/TV player clients often avoid YouTube's "not a bot" check without cookies.
+YT_OPTS = {"extractor_args": {"youtube": {"player_client": ["android", "ios", "tv", "web_safari"]}}}
 
 
 def is_youtube(url: str) -> bool:
@@ -102,7 +104,7 @@ def cookie_file(env_name="TIKTOK_COOKIES"):
     return path
 
 
-def make_ydl(env_name="TIKTOK_COOKIES"):
+def make_ydl(env_name="TIKTOK_COOKIES", extra=None):
     opts = {
         "quiet": True,
         "no_warnings": True,
@@ -112,6 +114,8 @@ def make_ydl(env_name="TIKTOK_COOKIES"):
     cf = cookie_file(env_name)
     if cf:
         opts["cookiefile"] = cf
+    if extra:
+        opts.update(extra)
     return YoutubeDL(opts)
 
 
@@ -397,7 +401,7 @@ def extract_video(url: str):
         name, env_name = "Facebook", "FB_COOKIES"
     else:
         name, env_name = "TikTok", "TIKTOK_COOKIES"
-    ydl = make_ydl(env_name)
+    ydl = make_ydl(env_name, extra=YT_OPTS if is_youtube(url) else None)
     try:
         info = ydl.extract_info(url, download=False)
     except DownloadError as exc:
