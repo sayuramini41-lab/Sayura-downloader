@@ -146,6 +146,27 @@ function videoCard(d) {
 
 function photoCard(d) {
   const card = el('div', { class: 'card' });
+
+  // TikTok's single-photo posts offer the same two choices as its native
+  // share sheet: download the available video rendition or the still image.
+  if (d.images.length === 1) {
+    card.append(...header(d, '1 photo'));
+    card.append(el('img', {
+      class: 'preview', src: d.images[0], referrerpolicy: 'no-referrer', alt: 'TikTok photo'
+    }));
+    const videoButton = d.has_video
+      ? el('a', { class: 'btn', href: api('video'), text: 'Download video' })
+      : el('span', { class: 'btn', 'aria-disabled': 'true', text: 'Video unavailable' });
+    card.append(el('div', { class: 'row' },
+      videoButton,
+      el('a', { class: 'btn secondary', href: api('image', { i: 0 }), text: 'Download image' })
+    ));
+    if (!d.has_video) {
+      card.append(el('div', { class: 'note', text: 'TikTok did not provide a video version for this post. The original image is available.' }));
+    }
+    return card;
+  }
+
   card.append(...header(d, d.images.length + ' photos'));
   card.append(el('div', { class: 'row' },
     el('a', { class: 'btn', href: api('zip'), text: 'Download all (ZIP)' }),
