@@ -3,24 +3,42 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>TikTok Downloader</title>
+<title>Sayura Downloader</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font-family: system-ui, sans-serif; max-width: 520px; margin: 0 auto; padding: 24px 16px; }
-  h1 { font-size: 1.4rem; }
+  :root { color-scheme: light dark; --bd: #8884; --accent: #111; --accent-fg: #fff; }
+  @media (prefers-color-scheme: dark) { :root { --accent: #eee; --accent-fg: #111; } }
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px 16px 48px; }
+  h1 { font-size: 1.4rem; margin: 0 0 16px; }
   form { display: flex; gap: 8px; }
-  input { flex: 1; padding: 10px; font-size: 1rem; border: 1px solid #888; border-radius: 8px; }
-  button, a.btn { padding: 10px 16px; font-size: 1rem; border: 0; border-radius: 8px; background: #111; color: #fff; text-decoration: none; cursor: pointer; }
-  #result { margin-top: 20px; }
-  #result img { width: 100%; max-height: 360px; object-fit: contain; border-radius: 8px; }
-  #msg { margin-top: 16px; color: #c0392b; }
+  input[type=url] { flex: 1; min-width: 0; padding: 10px; font-size: 1rem; border: 1px solid var(--bd); border-radius: 8px; background: transparent; color: inherit; }
+  button, a.btn { display: inline-block; padding: 10px 16px; font-size: 1rem; border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-fg); text-decoration: none; cursor: pointer; text-align: center; }
+  a.btn.secondary, button.secondary { background: transparent; color: inherit; border: 1px solid var(--bd); }
+  a.btn[aria-disabled=true] { opacity: .4; pointer-events: none; }
+  #msg { margin-top: 16px; min-height: 1.2em; }
+  #msg.err { color: #c0392b; }
+  .card { margin-top: 20px; }
+  .card h2 { font-size: 1rem; margin: 8px 0 4px; word-break: break-word; }
+  .meta { opacity: .7; font-size: .9rem; margin-bottom: 12px; }
+  .preview { width: 100%; max-height: 360px; object-fit: contain; border-radius: 8px; background: #8881; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; align-items: center; }
+  .seg { display: inline-flex; border: 1px solid var(--bd); border-radius: 8px; overflow: hidden; }
+  .seg label { padding: 8px 12px; cursor: pointer; }
+  .seg input { position: absolute; opacity: 0; pointer-events: none; }
+  .seg label:has(input:checked) { background: var(--accent); color: var(--accent-fg); }
+  select { padding: 9px; font-size: 1rem; border: 1px solid var(--bd); border-radius: 8px; background: transparent; color: inherit; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 12px; }
+  .grid figure { margin: 0; }
+  .grid img { width: 100%; aspect-ratio: 3/4; object-fit: cover; border-radius: 8px; background: #8881; display: block; }
+  .grid a { display: block; text-align: center; font-size: .85rem; margin-top: 4px; color: inherit; }
+  .note { font-size: .85rem; opacity: .7; }
   small { opacity: .7; }
 </style>
 </head>
 <body>
-  <h1>TikTok Downloader</h1>
+  <h1>Sayura Downloader</h1>
   <form id="f">
-    <input id="u" type="url" placeholder="Paste TikTok link" required>
+    <input id="u" type="url" placeholder="Paste TikTok video or photo link" required>
     <button>Go</button>
   </form>
   <div id="msg"></div>
@@ -28,29 +46,118 @@
   <p><small>Personal use only. Respect creators' rights.</small></p>
 
 <script>
-const f = document.getElementById('f');
-const u = document.getElementById('u');
-const msg = document.getElementById('msg');
-const result = document.getElementById('result');
+const $ = (id) => document.getElementById(id);
+const msg = $('msg'), result = $('result');
 
-f.addEventListener('submit', async (e) => {
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'text') n.textContent = v;
+    else if (v === true) n.setAttribute(k, '');
+    else if (v !== false && v != null) n.setAttribute(k, v);
+  }
+  kids.forEach((c) => n.append(c));
+  return n;
+}
+
+function say(text, isErr) {
+  msg.textContent = text;
+  msg.className = isErr ? 'err' : '';
+}
+
+const api = (kind, extra = {}) =>
+  '/api/download?' + new URLSearchParams({ url: current, kind, ...extra });
+
+let current = '';
+
+$('f').addEventListener('submit', async (e) => {
   e.preventDefault();
-  msg.textContent = 'Loading...';
-  result.innerHTML = '';
+  current = $('u').value.trim();
+  result.replaceChildren();
+  say('Loading...');
   try {
-    const r = await fetch('/api/info?url=' + encodeURIComponent(u.value.trim()));
+    const r = await fetch('/api/info?' + new URLSearchParams({ url: current }));
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Failed');
-    msg.textContent = '';
-    const dl = '/api/download?url=' + encodeURIComponent(u.value.trim());
-    result.innerHTML =
-      (d.thumbnail ? '<img src="' + d.thumbnail + '" alt="">' : '') +
-      '<p><b></b></p><a class="btn" href="' + dl + '">Download MP4</a>';
-    result.querySelector('b').textContent = d.title || 'Video';
+    say('');
+    result.append(d.type === 'photos' ? photoCard(d) : videoCard(d));
   } catch (err) {
-    msg.textContent = err.message;
+    say(err.message, true);
   }
 });
+
+function header(d, count) {
+  return [
+    el('h2', { text: d.title }),
+    el('div', { class: 'meta', text: '@' + d.uploader + (count ? ' · ' + count : '') }),
+  ];
+}
+
+function songButton(d) {
+  return d.has_audio
+    ? el('a', { class: 'btn secondary', href: api('audio'), text: 'Download song' })
+    : null;
+}
+
+function videoCard(d) {
+  const card = el('div', { class: 'card' });
+  if (d.thumbnail) card.append(el('img', { class: 'preview', src: d.thumbnail, referrerpolicy: 'no-referrer', alt: '' }));
+  card.append(...header(d, d.duration ? d.duration + 's' : ''));
+
+  const hasWm = d.formats.some((f) => f.watermark);
+  const hasClean = d.formats.some((f) => !f.watermark);
+  let mode = hasClean ? 'clean' : 'wm';
+
+  const quality = el('select');
+  const dl = el('a', { class: 'btn', text: 'Download video' });
+  const note = el('div', { class: 'note' });
+
+  const fill = () => {
+    const list = d.formats.filter((f) => f.watermark === (mode === 'wm'));
+    quality.replaceChildren(...list.map((f) => {
+      const mb = f.size ? ' · ' + (f.size / 1048576).toFixed(1) + ' MB' : '';
+      return el('option', { value: f.id, text: f.label + mb });
+    }));
+    const empty = list.length === 0;
+    dl.setAttribute('aria-disabled', empty ? 'true' : 'false');
+    note.textContent = empty ? 'Not available for this video.' : '';
+    update();
+  };
+  const update = () => { dl.href = api('video', { fid: quality.value }); };
+  quality.addEventListener('change', update);
+
+  const radio = (value, text, on, disabled) => {
+    const input = el('input', { type: 'radio', name: 'wm', value, checked: on, disabled });
+    input.addEventListener('change', () => { mode = value; fill(); });
+    return el('label', {}, input, text);
+  };
+  const seg = el('div', { class: 'seg' },
+    radio('clean', 'No watermark', mode === 'clean', !hasClean),
+    radio('wm', 'With watermark', mode === 'wm', !hasWm));
+
+  card.append(
+    el('div', { class: 'row' }, seg, quality),
+    el('div', { class: 'row' }, dl, songButton(d)),
+    note,
+  );
+  fill();
+  return card;
+}
+
+function photoCard(d) {
+  const card = el('div', { class: 'card' });
+  card.append(...header(d, d.images.length + ' photos'));
+  card.append(el('div', { class: 'row' },
+    el('a', { class: 'btn', href: api('zip'), text: 'Download all (ZIP)' }),
+    songButton(d)));
+  card.append(el('div', { class: 'note', text: 'Photos come without a watermark.' }));
+  const grid = el('div', { class: 'grid' });
+  d.images.forEach((src, i) => grid.append(el('figure', {},
+    el('img', { src, referrerpolicy: 'no-referrer', loading: 'lazy', alt: 'Photo ' + (i + 1) }),
+    el('a', { href: api('image', { i }), text: 'Save ' + (i + 1) }))));
+  card.append(grid);
+  return card;
+}
 </script>
 </body>
 </html>

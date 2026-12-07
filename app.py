@@ -1,12 +1,26 @@
+import io
+import re
+import time
 import urllib.request
-from urllib.parse import urlparse
+import zipfile
+from urllib.parse import parse_qs, urlparse
 
 from flask import Flask, Response, jsonify, request
 from yt_dlp import YoutubeDL
 
 app = Flask(__name__)
 
+UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
+CDN_HEADERS = {"User-Agent": UA, "Referer": "https://www.tiktok.com/"}
+SHORT_HOSTS = ("vm.tiktok.com", "vt.tiktok.com")
 
+
+class UserError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------- helpers
 def is_tiktok(url: str) -> bool:
     try:
         host = (urlparse(url).hostname or "").lower()
@@ -15,69 +29,276 @@ def is_tiktok(url: str) -> bool:
     return host == "tiktok.com" or host.endswith(".tiktok.com")
 
 
-def extract(url: str):
-    ydl = YoutubeDL({
+def safe(text, default="tiktok"):
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", str(text or default))[:60] or default
+
+
+def resolve(url: str) -> str:
+    """Follow TikTok short links so we can tell /photo/ from /video/."""
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    if host in SHORT_HOSTS or (host.endswith("tiktok.com") and p.path.startswith("/t/")):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return r.geturl()
+        except Exception:
+            return url
+    return url
+
+
+def make_ydl():
+    return YoutubeDL({
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
-        "format": "best",
         "socket_timeout": 15,
     })
+
+
+# ------------------------------------------------------------- extraction
+def extract_photo(url: str, post_id: str):
+    ydl = make_ydl()
+    ie = ydl.get_info_extractor("TikTok")
+    ie.initialize()
+    data, status = ie._extract_web_data_and_status(url, post_id)
+    if status == 10204:
+        raise UserError("TikTok blocked this server's IP address for this post")
+    if status in (10216, 10222):
+        raise UserError("This post is private")
+    if not data or status != 0:
+        raise UserError(f"Photo post not available (status {status})")
+
+    images = []
+    for im in (data.get("imagePost") or {}).get("images") or []:
+        urls = ((im.get("imageURL") or {}).get("urlList")) or []
+        # jpeg opens everywhere, webp is the fallback
+        pick = next((u for u in urls if "jpeg" in u or ".jpg" in u), urls[0] if urls else None)
+        if pick:
+            images.append(pick)
+    if not images:
+        raise UserError("No photos found in this post")
+
+    music = data.get("music") or {}
+    author = data.get("author") or {}
+    return {
+        "type": "photos",
+        "id": post_id,
+        "ydl": ydl,
+        "title": data.get("desc") or "Photo post",
+        "uploader": author.get("uniqueId") or author.get("nickname") or "tiktok",
+        "images": images,
+        "audio_url": music.get("playUrl") or None,
+        "audio_title": music.get("title") or "song",
+    }
+
+
+def extract_video(url: str):
+    ydl = make_ydl()
     info = ydl.extract_info(url, download=False)
-    return ydl, info
+    return {
+        "type": "video",
+        "id": info.get("id"),
+        "ydl": ydl,
+        "info": info,
+        "title": info.get("title") or info.get("description") or "Video",
+        "uploader": info.get("uploader") or "tiktok",
+    }
+
+
+_CACHE = {}
+
+
+def get_post(url: str):
+    now = time.time()
+    hit = _CACHE.get(url)
+    if hit and now - hit[0] < 300:
+        return hit[1]
+
+    final = resolve(url)
+    m = re.search(r"/photo/(\d+)", urlparse(final).path)
+    post = extract_photo(final.split("?")[0], m.group(1)) if m else extract_video(final)
+
+    if len(_CACHE) > 32:
+        _CACHE.clear()
+    _CACHE[url] = (now, post)
+    return post
+
+
+def video_options(info):
+    """Collapse yt-dlp's format list into (watermark, height) choices."""
+    best = {}
+    for f in info.get("formats") or []:
+        if not f.get("url") or f.get("vcodec") in (None, "none"):
+            continue
+        note = (f.get("format_note") or "").lower()
+        if "unplayable" in note:
+            continue
+        wm = "watermark" in note or f.get("format_id") in ("download", "download_addr")
+        height = f.get("height")
+        codec = (f.get("vcodec") or "").lower()
+        h264 = codec.startswith(("h264", "avc"))
+        key = (wm, height)
+        score = (h264, f.get("tbr") or 0)  # prefer H.264 (plays everywhere), then bitrate
+        if key not in best or score > best[key][0]:
+            best[key] = (score, f)
+
+    out = []
+    for (wm, height), (_, f) in best.items():
+        label = f"{height}p" if height else (f.get("format_id") or "video")
+        size = f.get("filesize") or f.get("filesize_approx")
+        out.append({
+            "id": f["format_id"],
+            "label": label,
+            "height": height or 0,
+            "watermark": wm,
+            "size": size,
+        })
+    out.sort(key=lambda o: (o["watermark"], -o["height"]))
+    return out
+
+
+def audio_format(info):
+    for f in info.get("formats") or []:
+        if f.get("url") and f.get("vcodec") == "none" and f.get("acodec") not in (None, "none"):
+            return f
+    return None
+
+
+# ---------------------------------------------------------------- streaming
+def stream_response(media_url, headers, filename, mimetype):
+    upstream = urllib.request.urlopen(
+        urllib.request.Request(media_url, headers=headers), timeout=25)
+
+    def gen():
+        try:
+            while True:
+                chunk = upstream.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            upstream.close()
+
+    resp = Response(gen(), mimetype=mimetype)
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    length = upstream.headers.get("Content-Length")
+    if length:
+        resp.headers["Content-Length"] = length
+    return resp
+
+
+def format_headers(post, f):
+    headers = dict(post["info"].get("http_headers") or {})
+    headers.update(f.get("http_headers") or {})
+    jar = post["ydl"].cookiejar
+    if hasattr(jar, "get_cookie_header"):
+        cookie = jar.get_cookie_header(f["url"])
+        if cookie:
+            headers["Cookie"] = cookie
+    return headers
+
+
+def audio_ext(url):
+    mime = (parse_qs(urlparse(url).query).get("mime_type") or [""])[0]
+    return "mp3" if "mpeg" in mime else "m4a"
+
+
+def image_ext(url):
+    return "jpg" if ("jpeg" in url or ".jpg" in url) else "webp"
+
+
+# ------------------------------------------------------------------- routes
+def get_url_arg():
+    url = request.args.get("url", "").strip()
+    if not is_tiktok(url):
+        raise UserError("Please give a valid TikTok link")
+    return url
+
+
+@app.errorhandler(UserError)
+def handle_user_error(e):
+    return jsonify(error=str(e)), 400
+
+
+@app.errorhandler(Exception)
+def handle_error(e):
+    return jsonify(error=str(e)[:300]), 502
 
 
 @app.get("/api/info")
 def info():
-    url = request.args.get("url", "").strip()
-    if not is_tiktok(url):
-        return jsonify(error="Please give a valid TikTok link"), 400
-    try:
-        _, data = extract(url)
+    post = get_post(get_url_arg())
+    if post["type"] == "photos":
         return jsonify(
-            title=data.get("title") or data.get("description") or "Video",
-            uploader=data.get("uploader"),
-            thumbnail=data.get("thumbnail"),
-            duration=data.get("duration"),
+            type="photos",
+            title=post["title"],
+            uploader=post["uploader"],
+            images=post["images"],
+            has_audio=bool(post["audio_url"]),
+            audio_title=post["audio_title"],
         )
-    except Exception as e:
-        return jsonify(error=str(e)[:300]), 502
+    data = post["info"]
+    return jsonify(
+        type="video",
+        title=post["title"],
+        uploader=post["uploader"],
+        thumbnail=data.get("thumbnail"),
+        duration=data.get("duration"),
+        formats=video_options(data),
+        has_audio=audio_format(data) is not None,
+    )
 
 
 @app.get("/api/download")
 def download():
-    url = request.args.get("url", "").strip()
-    if not is_tiktok(url):
-        return Response("Please give a valid TikTok link", status=400)
-    try:
-        ydl, data = extract(url)
-        media_url = data["url"]
-        headers = dict(data.get("http_headers") or {})
-        jar = ydl.cookiejar
-        if hasattr(jar, "get_cookie_header"):
-            cookie = jar.get_cookie_header(media_url)
-            if cookie:
-                headers["Cookie"] = cookie
+    url = get_url_arg()
+    kind = request.args.get("kind", "video")
+    post = get_post(url)
+    base = f"{safe(post['uploader'])}_{safe(post['id'], 'post')}"
 
-        upstream = urllib.request.urlopen(
-            urllib.request.Request(media_url, headers=headers), timeout=25)
-        name = f"{data.get('uploader', 'tiktok')}_{data.get('id', 'video')}.mp4"
+    # ---- song
+    if kind == "audio":
+        if post["type"] == "photos":
+            if not post["audio_url"]:
+                raise UserError("No song found for this post")
+            media, headers = post["audio_url"], CDN_HEADERS
+        else:
+            f = audio_format(post["info"])
+            if not f:
+                raise UserError("No separate audio track for this video")
+            media, headers = f["url"], format_headers(post, f)
+        ext = audio_ext(media)
+        return stream_response(media, headers, f"{base}.{ext}",
+                               "audio/mpeg" if ext == "mp3" else "audio/mp4")
 
-        def stream():
-            try:
-                while True:
-                    chunk = upstream.read(64 * 1024)
-                    if not chunk:
-                        break
-                    yield chunk
-            finally:
-                upstream.close()
+    # ---- photos
+    if post["type"] == "photos":
+        images = post["images"]
+        if kind == "image":
+            i = int(request.args.get("i", "0"))
+            if not 0 <= i < len(images):
+                raise UserError("Photo number out of range")
+            ext = image_ext(images[i])
+            return stream_response(images[i], CDN_HEADERS, f"{base}_{i + 1:02d}.{ext}",
+                                   "image/jpeg" if ext == "jpg" else "image/webp")
+        if kind == "zip":
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:
+                for i, u in enumerate(images):
+                    req = urllib.request.Request(u, headers=CDN_HEADERS)
+                    with urllib.request.urlopen(req, timeout=25) as r:
+                        z.writestr(f"{base}_{i + 1:02d}.{image_ext(u)}", r.read())
+            resp = Response(buf.getvalue(), mimetype="application/zip")
+            resp.headers["Content-Disposition"] = f'attachment; filename="{base}.zip"'
+            return resp
+        raise UserError("This is a photo post. Use kind=image, zip or audio")
 
-        resp = Response(stream(), mimetype="video/mp4")
-        resp.headers["Content-Disposition"] = f'attachment; filename="{name}"'
-        length = upstream.headers.get("Content-Length")
-        if length:
-            resp.headers["Content-Length"] = length
-        return resp
-    except Exception as e:
-        return Response("Download failed: " + str(e)[:300], status=502)
+    # ---- video
+    data = post["info"]
+    fid = request.args.get("fid")
+    formats = data.get("formats") or []
+    f = next((x for x in formats if x.get("format_id") == fid), None) if fid else None
+    if f is None:
+        f = {"url": data["url"], "http_headers": data.get("http_headers")}
+    return stream_response(f["url"], format_headers(post, f), f"{base}.mp4", "video/mp4")

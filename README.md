@@ -1,6 +1,11 @@
 # Sayura Downloader
 
-Simple TikTok downloader web app for Vercel (static page + Python API using yt-dlp).
+TikTok downloader web app for Vercel (static page + Flask API using yt-dlp).
+
+## Features
+- Videos: choose quality, with or without watermark (when TikTok offers both)
+- Photo posts: save each photo or all as ZIP
+- Download the song (audio) of a video or photo post
 
 ## Structure
 - `public/index.html` - UI
