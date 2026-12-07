@@ -325,6 +325,19 @@ def fb_photo_post(url: str):
     )
 
 
+def _fb_full_text(page: str) -> str:
+    """Longest "message": {"text": ...} string embedded in the post page's JSON."""
+    best = ""
+    for raw in re.findall(r'"message"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"', page):
+        try:
+            text = json.loads('"' + raw + '"')
+        except Exception:
+            continue
+        if len(text) > len(best):
+            best = text
+    return best.strip()
+
+
 def _fb_images(page: str):
     """Return (images, title, description) from a Facebook post page."""
     def meta(prop):
@@ -332,6 +345,9 @@ def _fb_images(page: str):
         return html.unescape(m.group(1)) if m else None
 
     title, desc = meta("og:title"), meta("og:description")
+    full = _fb_full_text(page)
+    if full and len(full) > len(desc or ""):
+        desc = full  # og:description is cut short; the page JSON has the whole caption
     og = meta("og:image")
     if og:
         return [og], title, desc
