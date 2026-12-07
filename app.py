@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlparse, unquote
 
 from flask import Flask, Response, jsonify, request
 from yt_dlp import YoutubeDL
+from yt_dlp.utils import DownloadError
 
 app = Flask(__name__)
 
@@ -52,13 +53,38 @@ def resolve(url: str) -> str:
     return url
 
 
+_COOKIE_FILE = None
+
+
+def cookie_file():
+    """Write the TIKTOK_COOKIES env var (Netscape cookies.txt text) to /tmp once.
+
+    Lets the server use the owner's logged-in session for age-restricted or
+    "log in to view" posts. Nothing is hard-coded; the value lives in Vercel.
+    """
+    global _COOKIE_FILE
+    raw = os.environ.get("TIKTOK_COOKIES", "").strip()
+    if not raw:
+        return None
+    if _COOKIE_FILE is None or not os.path.isfile(_COOKIE_FILE):
+        fd, path = tempfile.mkstemp(prefix="tt_cookies_", suffix=".txt", dir="/tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(raw + "\n")
+        _COOKIE_FILE = path
+    return _COOKIE_FILE
+
+
 def make_ydl():
-    return YoutubeDL({
+    opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 15,
-    })
+    }
+    cf = cookie_file()
+    if cf:
+        opts["cookiefile"] = cf
+    return YoutubeDL(opts)
 
 
 # ------------------------------------------------------------- extraction
@@ -226,7 +252,19 @@ def extract_photo(url: str, post_id: str):
 
 def extract_video(url: str):
     ydl = make_ydl()
-    info = ydl.extract_info(url, download=False)
+    try:
+        info = ydl.extract_info(url, download=False)
+    except DownloadError as exc:
+        msg = str(exc)
+        low = msg.lower()
+        if "log in" in low or "login" in low or "comfortable" in low:
+            raise UserError(
+                "TikTok needs a logged-in session for this post. Add your TikTok "
+                "cookies as the TIKTOK_COOKIES env var in Vercel and redeploy (see README)."
+            )
+        if "blocked" in low:
+            raise UserError("TikTok blocked this server's IP for this post. Try again later.")
+        raise UserError(msg.split("\n")[0][:250])
     return {
         "type": "video",
         "id": info.get("id"),

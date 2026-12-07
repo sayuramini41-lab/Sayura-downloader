@@ -20,3 +20,10 @@ vercel --prod
 ```
 
 Personal use only. Respect creators' rights and TikTok's Terms of Service.
+
+## Login-only posts (cookies)
+Some posts say "log in for access". On Vercel, add an env var:
+- Name: `TIKTOK_COOKIES`
+- Value: the full contents of a Netscape-format `cookies.txt` exported from a browser where you are logged into TikTok (e.g. "Get cookies.txt LOCALLY" extension). Use only your own account.
+
+Then redeploy.
