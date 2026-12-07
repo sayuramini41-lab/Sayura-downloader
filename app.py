@@ -165,6 +165,34 @@ def extract_photo(url: str, post_id: str):
 
     music = data.get("music") or {}
     author = data.get("author") or {}
+
+    # Some TikTok photo posts expose a downloadable slideshow/video stream
+    # alongside imagePost. Use it only when TikTok actually provides a URL.
+    video = data.get("video") or {}
+    video_url = video.get("playAddr") or video.get("downloadAddr") or video.get("play_addr")
+    if isinstance(video_url, dict):
+        video_url = video_url.get("urlList") or video_url.get("url_list")
+    if isinstance(video_url, list):
+        video_url = next((u for u in video_url if isinstance(u, str) and u.startswith("https://")), None)
+    if not (isinstance(video_url, str) and video_url.startswith("https://")):
+        video_url = None
+
+    # Fallback: ask yt-dlp whether TikTok exposes a video representation for
+    # the same post ID. This is optional; image downloading still works if not.
+    video_headers = CDN_HEADERS
+    if not video_url:
+        try:
+            video_info = make_ydl().extract_info(
+                f"https://www.tiktok.com/@{safe(author.get('uniqueId'), 'user')}/video/{post_id}",
+                download=False,
+            )
+            candidate = video_info.get("url")
+            if isinstance(candidate, str) and candidate.startswith("https://"):
+                video_url = candidate
+                video_headers = video_info.get("http_headers") or CDN_HEADERS
+        except Exception:
+            pass
+
     return {
         "type": "photos",
         "id": post_id,
@@ -174,6 +202,8 @@ def extract_photo(url: str, post_id: str):
         "images": images,
         "audio_url": music.get("playUrl") or None,
         "audio_title": music.get("title") or "song",
+        "video_url": video_url,
+        "video_headers": video_headers,
     }
 
 
@@ -321,6 +351,7 @@ def info():
             images=post["images"],
             has_audio=bool(post["audio_url"]),
             audio_title=post["audio_title"],
+            has_video=bool(post.get("video_url")),
         )
     data = post["info"]
     return jsonify(
@@ -359,6 +390,13 @@ def download():
     # ---- photos
     if post["type"] == "photos":
         images = post["images"]
+        if kind == "video":
+            if not post.get("video_url"):
+                raise UserError("TikTok did not provide a downloadable video version for this photo post")
+            return stream_response(
+                post["video_url"], post.get("video_headers") or CDN_HEADERS,
+                f"{base}.mp4", "video/mp4"
+            )
         if kind == "image":
             i = int(request.args.get("i", "0"))
             if not 0 <= i < len(images):
