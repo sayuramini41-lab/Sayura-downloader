@@ -30,3 +30,7 @@ Then redeploy.
 
 ### Facebook login-only posts
 Same as above, but use the env var `FB_COOKIES` with cookies exported while logged into Facebook.
+
+### YouTube
+Add the env var `YT_COOKIES` (Netscape cookies.txt from a logged-in YouTube session) when YouTube asks you to sign in or says "not a bot".
+YouTube downloads here are progressive streams only (video and audio together), so the top quality is usually 360p or 720p.

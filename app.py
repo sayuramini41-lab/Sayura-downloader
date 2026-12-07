@@ -52,8 +52,16 @@ def is_facebook(url: str) -> bool:
     return any(h == d or h.endswith("." + d) for d in FB_HOSTS)
 
 
+YT_HOSTS = ("youtube.com", "youtu.be")
+
+
+def is_youtube(url: str) -> bool:
+    h = _host(url)
+    return any(h == d or h.endswith("." + d) for d in YT_HOSTS)
+
+
 def is_supported(url: str) -> bool:
-    return is_tiktok(url) or is_facebook(url)
+    return is_tiktok(url) or is_facebook(url) or is_youtube(url)
 
 
 def safe(text, default="tiktok"):
@@ -383,7 +391,12 @@ def _fb_post(url, images, title, description=None):
 
 def extract_video(url: str):
     fb = is_facebook(url)
-    name, env_name = ("Facebook", "FB_COOKIES") if fb else ("TikTok", "TIKTOK_COOKIES")
+    if is_youtube(url):
+        name, env_name = "YouTube", "YT_COOKIES"
+    elif fb:
+        name, env_name = "Facebook", "FB_COOKIES"
+    else:
+        name, env_name = "TikTok", "TIKTOK_COOKIES"
     ydl = make_ydl(env_name)
     try:
         info = ydl.extract_info(url, download=False)
@@ -392,7 +405,7 @@ def extract_video(url: str):
         low = msg.lower()
         if fb and "no video" in low:
             return fb_photo_post(url)
-        if "log in" in low or "login" in low or "comfortable" in low:
+        if any(k in low for k in ("log in", "login", "sign in", "comfortable", "not a bot")):
             raise UserError(
                 f"{name} needs a logged-in session for this post. Add your {name} "
                 f"cookies as the {env_name} env var in Vercel and redeploy (see README)."
@@ -429,12 +442,14 @@ def get_post(url: str):
     return post
 
 
-def video_options(info):
+def video_options(info, require_audio=False):
     """Collapse yt-dlp's format list into (watermark, height) choices."""
     best = {}
     for f in info.get("formats") or []:
         if not f.get("url") or f.get("vcodec") in (None, "none"):
             continue
+        if require_audio and f.get("acodec") in (None, "none"):
+            continue  # YouTube video-only streams would download without sound
         note = (f.get("format_note") or "").lower()
         if "unplayable" in note:
             continue
@@ -651,7 +666,7 @@ def info():
         uploader=post["uploader"],
         thumbnail=data.get("thumbnail"),
         duration=data.get("duration"),
-        formats=video_options(data),
+        formats=video_options(data, require_audio=is_youtube(url)),
         has_audio=audio_format(data) is not None,
     )
 
