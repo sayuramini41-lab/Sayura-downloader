@@ -126,8 +126,14 @@ def make_ydl(env_name="TIKTOK_COOKIES", extra=None, is_yt=False):
         "socket_timeout": 20,
         "http_headers": {"User-Agent": YT_UA if is_yt else UA},
     }
+    try:
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+        opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+    except Exception:
+        pass
+
     if is_yt:
-        # Cookies are never used for YouTube; configure JS runtime and player clients.
+        # Cookies are never used for YouTube; configure JS runtime (yt-dlp-ejs) and player clients.
         opts["js_runtimes"] = {"node": {}, "deno": {}}
         opts["extractor_args"] = {
             "youtube": {
@@ -431,9 +437,234 @@ def _pick_stream_url(info, fid=None):
     raise UserError("No downloadable stream URL found for this video")
 
 
+
+# -------------------------------------------------- YouTube public instances
+PIPED_INSTANCES = [
+    "https://pipedapi.kavin.rocks",
+    "https://pipedapi.leptons.xyz",
+    "https://piped-api.privacy.com.de",
+    "https://pipedapi.adminforge.de",
+    "https://api.piped.yt",
+    "https://pipedapi.drgns.space",
+    "https://pipedapi.owo.si",
+    "https://pipedapi.ducks.party",
+    "https://piped-api.codespace.cz",
+    "https://pipedapi.reallyaweso.me",
+    "https://api.piped.private.coffee",
+    "https://pipedapi.darkness.services",
+]
+
+INVIDIOUS_INSTANCES = [
+    "https://inv.nadeko.net",
+    "https://invidious.nerdvpn.de",
+    "https://yt.chocolatemoo53.com",
+    "https://invidious.tiekoetter.com",
+    "https://yewtu.be",
+    "https://invidious.privacydev.net",
+]
+
+
+def _yt_video_id(url: str) -> str:
+    p = urlparse(url)
+    host = (p.hostname or "").lower()
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        vid = p.path.strip("/").split("/")[0]
+        if vid:
+            return vid
+    qs = parse_qs(p.query)
+    if qs.get("v"):
+        return qs["v"][0]
+    m = re.search(r"/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})", p.path)
+    if m:
+        return m.group(1)
+    raise UserError("Could not find a valid YouTube video ID in that link")
+
+
+def _fetch_json(api_url: str, timeout: int = 8):
+    req = urllib.request.Request(
+        api_url,
+        headers={
+            "User-Agent": YT_UA,
+            "Accept": "application/json",
+        },
+    )
+    with _urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def _parse_quality_height(label: str) -> int:
+    m = re.search(r"(\d{3,4})p", str(label or ""))
+    return int(m.group(1)) if m else 0
+
+
+def _try_piped(video_id: str):
+    custom = [x.strip().rstrip("/") for x in os.environ.get("PIPED_INSTANCES", "").split(",") if x.strip()]
+    instances = custom + [x for x in PIPED_INSTANCES if x not in custom]
+
+    for base in instances:
+        try:
+            data = _fetch_json(f"{base}/streams/{video_id}", timeout=7)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            continue
+
+        formats = []
+        # Combined audio+video streams (videoOnly == False)
+        for idx, s in enumerate(data.get("videoStreams") or []):
+            stream_url = s.get("url")
+            if not stream_url or not stream_url.startswith("https://"):
+                continue
+            if s.get("videoOnly") is True:
+                continue
+            quality = s.get("quality") or ""
+            height = _parse_quality_height(quality)
+            fmt = (s.get("format") or "MP4").lower()
+            codec = (s.get("codec") or "").lower()
+            formats.append({
+                "format_id": f"piped_v_{idx}",
+                "url": stream_url,
+                "ext": "webm" if "webm" in fmt else "mp4",
+                "height": height,
+                "vcodec": codec or "avc1",
+                "acodec": "mp4a",
+                "tbr": (s.get("bitrate") or 0) / 1000.0,
+                "filesize": s.get("contentLength"),
+                "http_headers": {"User-Agent": YT_UA},
+            })
+
+        # Audio-only streams
+        audio_streams = data.get("audioStreams") or []
+        audio_streams_sorted = sorted(
+            [a for a in audio_streams if isinstance(a.get("url"), str) and a["url"].startswith("https://")],
+            key=lambda a: a.get("bitrate") or 0,
+            reverse=True,
+        )
+        for idx, a in enumerate(audio_streams_sorted):
+            fmt = (a.get("format") or "M4A").lower()
+            formats.append({
+                "format_id": f"piped_a_{idx}",
+                "url": a["url"],
+                "ext": "webm" if "webm" in fmt or "opus" in fmt else "m4a",
+                "height": 0,
+                "vcodec": "none",
+                "acodec": a.get("codec") or "mp4a",
+                "tbr": (a.get("bitrate") or 0) / 1000.0,
+                "filesize": a.get("contentLength"),
+                "http_headers": {"User-Agent": YT_UA},
+            })
+
+        if not formats:
+            continue
+
+        return {
+            "id": video_id,
+            "title": data.get("title") or "YouTube Video",
+            "uploader": data.get("uploader") or "YouTube",
+            "thumbnail": data.get("thumbnailUrl"),
+            "duration": data.get("duration"),
+            "formats": formats,
+            "http_headers": {"User-Agent": YT_UA},
+        }
+    return None
+
+
+def _try_invidious(video_id: str):
+    custom = [x.strip().rstrip("/") for x in os.environ.get("INVIDIOUS_INSTANCES", "").split(",") if x.strip()]
+    instances = custom + [x for x in INVIDIOUS_INSTANCES if x not in custom]
+
+    for base in instances:
+        try:
+            data = _fetch_json(f"{base}/api/v1/videos/{video_id}", timeout=7)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("error"):
+            continue
+
+        formats = []
+        # formatStreams in Invidious are progressive (combined audio + video)
+        for idx, s in enumerate(data.get("formatStreams") or []):
+            stream_url = s.get("url")
+            if not stream_url or not stream_url.startswith("https://"):
+                continue
+            quality = s.get("qualityLabel") or s.get("resolution") or ""
+            height = _parse_quality_height(quality)
+            container = (s.get("container") or "mp4").lower()
+            formats.append({
+                "format_id": f"inv_v_{idx}",
+                "url": stream_url,
+                "ext": container,
+                "height": height,
+                "vcodec": s.get("encoding") or "avc1",
+                "acodec": "mp4a",
+                "tbr": 0,
+                "filesize": None,
+                "http_headers": {"User-Agent": YT_UA},
+            })
+
+        # adaptiveFormats for audio-only
+        adaptive = data.get("adaptiveFormats") or []
+        audio_only = [
+            a for a in adaptive
+            if isinstance(a.get("url"), str)
+            and a["url"].startswith("https://")
+            and str(a.get("type") or "").startswith("audio/")
+        ]
+        audio_only.sort(key=lambda a: int(a.get("bitrate") or 0), reverse=True)
+        for idx, a in enumerate(audio_only):
+            atype = str(a.get("type") or "").lower()
+            formats.append({
+                "format_id": f"inv_a_{idx}",
+                "url": a["url"],
+                "ext": "webm" if "webm" in atype or "opus" in atype else "m4a",
+                "height": 0,
+                "vcodec": "none",
+                "acodec": "opus" if "opus" in atype else "mp4a",
+                "tbr": int(a.get("bitrate") or 0) / 1000.0,
+                "filesize": int(a["clen"]) if str(a.get("clen") or "").isdigit() else None,
+                "http_headers": {"User-Agent": YT_UA},
+            })
+
+        if not formats:
+            continue
+
+        thumbs = data.get("videoThumbnails") or []
+        thumb = thumbs[0].get("url") if thumbs else None
+        return {
+            "id": video_id,
+            "title": data.get("title") or "YouTube Video",
+            "uploader": data.get("author") or "YouTube",
+            "thumbnail": thumb,
+            "duration": data.get("lengthSeconds"),
+            "formats": formats,
+            "http_headers": {"User-Agent": YT_UA},
+        }
+    return None
+
+
+def extract_youtube_public(url: str):
+    video_id = _yt_video_id(url)
+    info = _try_piped(video_id) or _try_invidious(video_id)
+    if not info:
+        raise UserError(
+            "All public Piped and Invidious instances failed or are temporarily rate-limited. "
+            "Please try again in a moment."
+        )
+    return {
+        "type": "video",
+        "id": video_id,
+        "ydl": None,
+        "info": info,
+        "title": info.get("title") or "YouTube Video",
+        "uploader": info.get("uploader") or "YouTube",
+    }
+
+
 def extract_video(url: str):
+    if is_youtube(url):
+        return extract_youtube_public(url)
     fb = is_facebook(url)
-    yt = is_youtube(url)
+    yt = False
     if yt:
         name, env_name = "YouTube", None
     elif fb:
@@ -561,11 +792,13 @@ def stream_response(media_url, headers, filename, mimetype):
 def format_headers(post, f):
     headers = dict(post["info"].get("http_headers") or {})
     headers.update(f.get("http_headers") or {})
-    jar = post["ydl"].cookiejar
-    if hasattr(jar, "get_cookie_header"):
-        cookie = jar.get_cookie_header(f["url"])
-        if cookie:
-            headers["Cookie"] = cookie
+    ydl = post.get("ydl")
+    if ydl is not None:
+        jar = getattr(ydl, "cookiejar", None)
+        if hasattr(jar, "get_cookie_header"):
+            cookie = jar.get_cookie_header(f["url"])
+            if cookie:
+                headers["Cookie"] = cookie
     return headers
 
 
