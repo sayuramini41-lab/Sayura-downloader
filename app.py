@@ -18,6 +18,8 @@ app = Flask(__name__)
 
 UA = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
+YT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+         "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 CDN_HEADERS = {"User-Agent": UA, "Referer": "https://www.tiktok.com/"}
 SHORT_HOSTS = ("vm.tiktok.com", "vt.tiktok.com")
 
@@ -99,9 +101,10 @@ _COOKIE_FILES = {}
 
 
 def cookie_file(env_name="TIKTOK_COOKIES"):
-    """Write a Netscape cookies.txt from a Vercel env var to /tmp (once per var).
+    """Write a Netscape cookies.txt from an env var to /tmp (once per var).
 
-    TIKTOK_COOKIES for TikTok, FB_COOKIES for Facebook. Nothing is hard-coded.
+    TIKTOK_COOKIES for TikTok, FB_COOKIES for Facebook.
+    YouTube deliberately never uses cookies.
     """
     raw = os.environ.get(env_name, "").strip()
     if not raw:
@@ -115,18 +118,27 @@ def cookie_file(env_name="TIKTOK_COOKIES"):
     return path
 
 
-def make_ydl(env_name="TIKTOK_COOKIES", extra=None):
+def make_ydl(env_name="TIKTOK_COOKIES", extra=None, is_yt=False):
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "socket_timeout": 20,
+        "http_headers": {"User-Agent": YT_UA if is_yt else UA},
     }
-    # YouTube deliberately runs without cookies. TikTok/Facebook may still
-    # use their own optional cookie environment variables when configured.
-    cf = cookie_file(env_name) if env_name else None
-    if cf:
-        opts["cookiefile"] = cf
+    if is_yt:
+        # Cookies are never used for YouTube; configure JS runtime and player clients.
+        opts["js_runtimes"] = {"node": {}, "deno": {}}
+        opts["extractor_args"] = {
+            "youtube": {
+                "player_client": ["android_vr", "tv", "web"],
+            }
+        }
+    else:
+        cf = cookie_file(env_name) if env_name else None
+        if cf:
+            opts["cookiefile"] = cf
+
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
     if extra:
@@ -151,7 +163,6 @@ def _photo_item_from_page(page: str, post_id: str):
     page = html.unescape(page)
     candidates = []
 
-    # TikTok has used these script containers for its server-rendered state.
     patterns = (
         r'<script[^>]+id=["\']__UNIVERSAL_DATA_FOR_REHYDRATION__["\'][^>]*>(.*?)</script>',
         r'<script[^>]+id=["\']SIGI_STATE["\'][^>]*>(.*?)</script>',
@@ -165,11 +176,10 @@ def _photo_item_from_page(page: str, post_id: str):
             except Exception:
                 pass
 
-    # Fallback: inspect JSON-looking script bodies without evaluating JavaScript.
     if not candidates:
         for raw in re.findall(r'<script[^>]*>(.*?)</script>', page, flags=re.I | re.S):
             raw = raw.strip()
-            if raw.startswith('{') and ('imagePost' in raw or 'itemStruct' in raw):
+            if raw.startswith("{") and ("imagePost" in raw or "itemStruct" in raw):
                 try:
                     candidates.append(json.loads(raw))
                 except Exception:
@@ -177,31 +187,23 @@ def _photo_item_from_page(page: str, post_id: str):
 
     for root in candidates:
         for item in _walk_dicts(root):
-            if str(item.get('id') or item.get('aweme_id') or '') != str(post_id):
+            if str(item.get("id") or item.get("aweme_id") or "") != str(post_id):
                 continue
-            image_post = item.get('imagePost') or item.get('image_post')
-            if isinstance(image_post, dict) and isinstance(image_post.get('images'), list):
+            image_post = item.get("imagePost") or item.get("image_post")
+            if isinstance(image_post, dict) and isinstance(image_post.get("images"), list):
                 return item
 
-    # Some page payloads omit the post id on the nested item; accept only a
-    # unique imagePost object from the page to avoid selecting unrelated media.
     found = []
     for root in candidates:
         for item in _walk_dicts(root):
-            image_post = item.get('imagePost') or item.get('image_post')
-            if isinstance(image_post, dict) and isinstance(image_post.get('images'), list):
+            image_post = item.get("imagePost") or item.get("image_post")
+            if isinstance(image_post, dict) and isinstance(image_post.get("images"), list):
                 found.append(item)
     return found[0] if len(found) == 1 else None
 
 
 def extract_photo(url: str, post_id: str):
-    """Extract public carousel images from TikTok's server-rendered page data.
-
-    yt-dlp currently treats /photo/ links as unsupported; its private
-    _extract_web_data_and_status method is intentionally not used here.
-    """
-    # TikTok's photo route is not matched by yt-dlp. Its /video/ page for the
-    # same post ID can expose the public item JSON, including imagePost.images.
+    """Extract public carousel images from TikTok's server-rendered page data."""
     page_url = re.sub(r"/photo/\d+", f"/video/{post_id}", urlparse(url).path)
     page_url = "https://www.tiktok.com" + page_url
     req = urllib.request.Request(page_url, headers={
@@ -212,7 +214,7 @@ def extract_photo(url: str, post_id: str):
     })
     try:
         with _urlopen(req, timeout=20) as response:
-            page = response.read(8 * 1024 * 1024).decode('utf-8', errors='replace')
+            page = response.read(8 * 1024 * 1024).decode("utf-8", errors="replace")
     except Exception as exc:
         raise UserError(f"Could not read TikTok photo page: {str(exc)[:160]}")
 
@@ -242,9 +244,6 @@ def extract_photo(url: str, post_id: str):
     music = data.get("music") or {}
     author = data.get("author") or {}
 
-    # Do not treat an arbitrary TikTok playAddr or yt-dlp's top-level `url`
-    # as a video: some photo posts expose an audio-only rendition there.
-    # Select only a format whose metadata confirms BOTH video and audio.
     video_url = None
     video_headers = CDN_HEADERS
     try:
@@ -260,7 +259,7 @@ def extract_photo(url: str, post_id: str):
             and f.get("vcodec") not in (None, "none")
             and f.get("acodec") not in (None, "none")
         ]
-        # Prefer broadly compatible MP4/H.264 formats, then higher quality.
+
         def video_score(f):
             ext = (f.get("ext") or "").lower()
             vcodec = (f.get("vcodec") or "").lower()
@@ -279,8 +278,6 @@ def extract_photo(url: str, post_id: str):
             if not video_headers:
                 video_headers = CDN_HEADERS
     except Exception:
-        # A photo download remains available even if TikTok exposes no
-        # combined audio+video rendition for this post.
         pass
 
     return {
@@ -309,12 +306,7 @@ def _fb_cookie_header():
 
 
 def fb_photo_post(url: str):
-    """Read a public Facebook photo page (yt-dlp has no Facebook photo extractor).
-
-    Tries desktop and mobile hosts/user agents with browser-like headers, since
-    Facebook rejects some plain requests with HTTP 400. Uses the post's
-    og:image; falls back to a few scontent image URLs in the page JSON.
-    """
+    """Read a public Facebook photo page (yt-dlp has no Facebook photo extractor)."""
     mobile_ua = ("Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
                  "(KHTML, like Gecko) Chrome/124.0 Mobile Safari/537.36")
     hosts = [url]
@@ -374,7 +366,7 @@ def _fb_images(page: str):
     title, desc = meta("og:title"), meta("og:description")
     full = _fb_full_text(page)
     if full and len(full) > len(desc or ""):
-        desc = full  # og:description is cut short; the page JSON has the whole caption
+        desc = full
     og = meta("og:image")
     if og:
         return [og], title, desc
@@ -390,6 +382,7 @@ def _fb_images(page: str):
         if len(images) >= 4:
             break
     return images, title, desc
+
 
 def _fb_post(url, images, title, description=None):
     m = re.search(r"(\d{6,})", url)
@@ -408,20 +401,47 @@ def _fb_post(url, images, title, description=None):
         "image_headers": {"User-Agent": FB_UA, "Referer": "https://www.facebook.com/"},
     }
 
+
+def _pick_stream_url(info, fid=None):
+    formats = [
+        f for f in (info.get("formats") or [])
+        if isinstance(f.get("url"), str) and f["url"].startswith("https://")
+    ]
+    if fid:
+        exact = next((x for x in formats if str(x.get("format_id")) == str(fid)), None)
+        if exact:
+            return exact
+
+    progressive = [
+        f for f in formats
+        if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none")
+    ]
+    if progressive:
+        progressive.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        return progressive[0]
+
+    videos = [f for f in formats if f.get("vcodec") not in (None, "none")]
+    if videos:
+        videos.sort(key=lambda f: (f.get("height") or 0, f.get("tbr") or 0), reverse=True)
+        return videos[0]
+
+    if info.get("url"):
+        return {"url": info["url"], "http_headers": info.get("http_headers")}
+
+    raise UserError("No downloadable stream URL found for this video")
+
+
 def extract_video(url: str):
     fb = is_facebook(url)
-    if is_youtube(url):
+    yt = is_youtube(url)
+    if yt:
         name, env_name = "YouTube", None
     elif fb:
         name, env_name = "Facebook", "FB_COOKIES"
     else:
         name, env_name = "TikTok", "TIKTOK_COOKIES"
-    ydl_options = None
-    if is_youtube(url):
-        # Select a single progressive stream (audio + video together). This
-        # avoids returning a video-only DASH stream that would have no sound.
-        ydl_options = {"format": "best[acodec!=none][vcodec!=none]/best"}
-    ydl = make_ydl(env_name, extra=ydl_options)
+
+    ydl = make_ydl(env_name, is_yt=yt)
     try:
         info = ydl.extract_info(url, download=False)
     except DownloadError as exc:
@@ -430,11 +450,10 @@ def extract_video(url: str):
         if fb and "no video" in low:
             return fb_photo_post(url)
         if any(k in low for k in ("log in", "login", "sign in", "comfortable", "not a bot")):
-            if name == "YouTube":
+            if yt:
                 raise UserError(
-                    "YouTube did not allow this request without signing in. "
-                    "This API does not use YouTube cookies; try a public video "
-                    "that is available without an account."
+                    "YouTube blocked this request without sign-in on this IP. "
+                    "Try another public video or check network/IP restrictions."
                 )
             raise UserError(
                 f"{name} needs a logged-in session for this post. Add your {name} "
@@ -444,13 +463,14 @@ def extract_video(url: str):
         if "blocked" in low:
             raise UserError(f"{name} blocked this server's IP for this post. Try again later.")
         raise UserError(msg.split("\n")[0][:250])
+
     return {
         "type": "video",
         "id": info.get("id"),
         "ydl": ydl,
         "info": info,
         "title": info.get("title") or info.get("description") or "Video",
-        "uploader": info.get("uploader") or "tiktok",
+        "uploader": info.get("uploader") or ("youtube" if yt else "tiktok"),
     }
 
 
@@ -480,7 +500,7 @@ def video_options(info, require_audio=False):
         if not f.get("url") or f.get("vcodec") in (None, "none"):
             continue
         if require_audio and f.get("acodec") in (None, "none"):
-            continue  # YouTube video-only streams would download without sound
+            continue
         note = (f.get("format_note") or "").lower()
         if "unplayable" in note:
             continue
@@ -489,7 +509,7 @@ def video_options(info, require_audio=False):
         codec = (f.get("vcodec") or "").lower()
         h264 = codec.startswith(("h264", "avc"))
         key = (wm, height)
-        score = (h264, f.get("tbr") or 0)  # prefer H.264 (plays everywhere), then bitrate
+        score = (h264, f.get("tbr") or 0)
         if key not in best or score > best[key][0]:
             best[key] = (score, f)
 
@@ -577,12 +597,7 @@ def fetch_to_file(media_url, headers, target, max_bytes):
 
 
 def generated_photo_video_response(post, filename):
-    """Build a one-photo TikTok post as MP4 using its original photo and song.
-
-    This is a local conversion: image + TikTok CDN audio are combined with
-    the ffmpeg binary bundled by imageio-ffmpeg. No third-party downloader API
-    is used. The output is streamed from /tmp and removed after the response.
-    """
+    """Build a one-photo TikTok post as MP4 using its original photo and song."""
     if not post.get("images"):
         raise UserError("No photo is available for video creation")
     if not post.get("audio_url"):
@@ -730,9 +745,6 @@ def download():
         images = post["images"]
         img_headers = post.get("image_headers") or CDN_HEADERS
         if kind == "video":
-            # Prefer a real video rendition if TikTok exposes one. For a
-            # single-photo post without a native video stream, create an MP4
-            # locally from the original image and the post's own soundtrack.
             if post.get("video_url"):
                 return stream_response(
                     post["video_url"], post.get("video_headers") or CDN_HEADERS,
@@ -768,8 +780,7 @@ def download():
     # ---- video
     data = post["info"]
     fid = request.args.get("fid")
-    formats = data.get("formats") or []
-    f = next((x for x in formats if x.get("format_id") == fid), None) if fid else None
-    if f is None:
-        f = {"url": data["url"], "http_headers": data.get("http_headers")}
-    return stream_response(f["url"], format_headers(post, f), f"{base}.mp4", "video/mp4")
+    f = _pick_stream_url(data, fid)
+    ext = f.get("ext") or "mp4"
+    mime = "video/webm" if ext == "webm" else "video/mp4"
+    return stream_response(f["url"], format_headers(post, f), f"{base}.{ext}", mime)
