@@ -4,6 +4,8 @@ import io
 import json
 import re
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 import os
@@ -11,7 +13,7 @@ import subprocess
 import tempfile
 from urllib.parse import parse_qs, urlparse, unquote
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, jsonify, redirect, request
 from yt_dlp import YoutubeDL
 from yt_dlp.utils import DownloadError
 
@@ -769,21 +771,76 @@ def _try_invidious(video_id: str):
     return None
 
 
+# ------------------------------------------------ YouTube via the yt-download API
+# Your own Vercel project (Yt-download). Override with the YT_API_BASE env var.
+YT_API_BASE = os.environ.get("YT_API_BASE", "https://ytdownload-chi.vercel.app").strip().rstrip("/")
+YT_QUALITIES = [144, 240, 360, 480, 720, 1080, 1440]  # qualities the API accepts
+
+
+def _yt_api(path: str, params: dict, timeout: int = 58):
+    req = urllib.request.Request(
+        f"{YT_API_BASE}/api/{path}?" + urllib.parse.urlencode(params),
+        headers={"User-Agent": YT_UA, "Accept": "application/json"},
+    )
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read(1024 * 1024).decode("utf-8", errors="replace"))
+        except Exception:
+            raise UserError(f"YouTube service returned HTTP {e.code}")
+    except Exception as e:
+        raise UserError("YouTube service is not reachable: " + str(e)[:120])
+
+
+def _yt_watch_url(video_id: str) -> str:
+    return "https://www.youtube.com/watch?v=" + video_id
+
+
+def _nearest_quality(h: int) -> int:
+    return min(YT_QUALITIES, key=lambda q: abs(q - h))
+
+
 def extract_youtube_public(url: str):
     video_id = _yt_video_id(url)
-    info = _try_piped(video_id) or _try_invidious(video_id) or _try_savenow(video_id)
-    if not info:
-        raise UserError(
-            "All public Piped and Invidious instances failed or are temporarily rate-limited. "
-            "Please try again in a moment."
-        )
-    return {
-        "type": "video",
+    data = _yt_api("ytlist", {"url": _yt_watch_url(video_id)})
+    if not isinstance(data, dict) or not data.get("status"):
+        raise UserError((data or {}).get("message") or "YouTube service could not read this video")
+
+    heights = set()
+    for f in data.get("formats") or []:
+        if not f.get("audio") and f.get("resolution"):
+            heights.add(_nearest_quality(int(f["resolution"])))
+    if not heights:
+        heights = {360, 720}
+
+    formats = []
+    for h in sorted(heights):
+        formats.append({
+            "format_id": f"ytapi_{h}",
+            # the yt-download API merges video + audio and streams one MP4 with sound
+            "url": f"{YT_API_BASE}/api/ytmux?" + urllib.parse.urlencode({"url": _yt_watch_url(video_id), "quality": h}),
+            "ext": "mp4", "height": h, "vcodec": "h264", "acodec": "mp4a",
+            "tbr": 0, "filesize": None, "http_headers": {"User-Agent": YT_UA},
+        })
+    formats.append({  # marker so the UI shows the "song" button; resolved in /api/download
+        "format_id": "ytapi_audio", "url": f"{YT_API_BASE}/api/ytmp3", "ext": "m4a",
+        "height": 0, "vcodec": "none", "acodec": "mp4a", "tbr": 0, "filesize": None,
+        "http_headers": {"User-Agent": YT_UA},
+    })
+    info = {
         "id": video_id,
-        "ydl": None,
-        "info": info,
-        "title": info.get("title") or "YouTube Video",
-        "uploader": info.get("uploader") or "YouTube",
+        "title": data.get("title") or "YouTube Video",
+        "uploader": "YouTube",
+        "thumbnail": data.get("thumbnail"),
+        "duration": data.get("duration"),
+        "formats": formats,
+        "http_headers": {"User-Agent": YT_UA},
+    }
+    return {
+        "type": "video", "id": video_id, "ydl": None, "info": info,
+        "title": info["title"], "uploader": info["uploader"],
     }
 
 
@@ -1093,9 +1150,13 @@ def download():
             media, headers = post["audio_url"], CDN_HEADERS
         else:
             f = audio_format(post["info"])
-            if not f and is_youtube(url):
-                resolved = _savenow_download(post["id"], "mp3")
-                media, headers = resolved["url"], {"User-Agent": YT_UA}
+            if is_youtube(url):
+                r = _yt_api("ytmp3", {"url": _yt_watch_url(post["id"]), "format": "mp3"})
+                if not r.get("status") or not r.get("url"):
+                    raise UserError(r.get("message") or "YouTube service could not get the audio")
+                if os.environ.get("YT_PROXY_STREAM") != "1":
+                    return redirect(r["url"], code=302)  # browser downloads straight from the CDN
+                media, headers = r["url"], {"User-Agent": YT_UA}
             elif not f:
                 raise UserError("No separate audio track for this video")
             else:
@@ -1145,6 +1206,8 @@ def download():
     data = post["info"]
     fid = request.args.get("fid")
     f = _pick_stream_url(data, fid)
+    if is_youtube(url) and str(f.get("format_id", "")).startswith("ytapi_"):
+        return redirect(f["url"], code=302)
     ext = f.get("ext") or "mp4"
     mime = "video/webm" if ext == "webm" else "video/mp4"
     return stream_response(f["url"], format_headers(post, f), f"{base}.{ext}", mime)
