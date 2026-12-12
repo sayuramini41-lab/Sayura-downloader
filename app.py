@@ -1,4 +1,5 @@
 import html
+import hashlib
 import io
 import json
 import re
@@ -492,6 +493,132 @@ def _fetch_json(api_url: str, timeout: int = 8):
         return json.loads(resp.read(4 * 1024 * 1024).decode("utf-8", errors="replace"))
 
 
+
+# ------------------------------------------------------------- SaveNow fallback
+# Python port of the SaveNow flow used by the tested Node.js source.
+SAVENOW_BASE = "https://p.savenow.to"
+SAVENOW_KEY = "dfcb6d76f2f6a9894gjkege8a4ab232222"
+SAVENOW_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "application/json",
+    "Referer": "https://y2down.cc/",
+    "Origin": "https://y2down.cc",
+}
+
+
+def _savenow_json(url: str, headers=None, payload=None, timeout=20):
+    request_headers = dict(SAVENOW_HEADERS)
+    if headers:
+        request_headers.update(headers)
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        request_headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=request_headers)
+    with _urlopen(req, timeout=timeout) as response:
+        return json.loads(response.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
+
+
+def _savenow_download(video_id: str, media_format: str):
+    """Resolve a SaveNow MP4/MP3 link; no npm package or Node dependency required."""
+    challenge = _savenow_json(f"{SAVENOW_BASE}/api/pow/challenge", timeout=15)
+    if not isinstance(challenge, dict) or not challenge.get("salt"):
+        raise UserError("SaveNow challenge failed")
+
+    difficulty = int(challenge.get("difficulty") or 0)
+    if difficulty < 0 or difficulty > 8:
+        raise UserError("SaveNow challenge difficulty is outside the supported limit")
+
+    prefix = "0" * difficulty
+    nonce = 0
+    while nonce < 100_000_000:
+        digest = hashlib.sha256(f"{challenge['salt']}:{nonce}".encode()).hexdigest()
+        if digest.startswith(prefix):
+            break
+        nonce += 1
+    else:
+        raise UserError("SaveNow proof-of-work could not be completed")
+
+    verified = _savenow_json(
+        f"{SAVENOW_BASE}/api/pow/verify",
+        headers={"Authorization": ""},
+        payload={
+            "salt": challenge["salt"],
+            "difficulty": challenge.get("difficulty"),
+            "expires_at": challenge.get("expires_at"),
+            "signature": challenge.get("signature"),
+            "nonce": nonce,
+        },
+        timeout=15,
+    )
+    if not isinstance(verified, dict) or not verified.get("success") or not verified.get("token"):
+        raise UserError("SaveNow token verification failed")
+
+    auth_headers = {"Authorization": "Bearer " + verified["token"]}
+    query = (
+        "format=" + urllib.parse.quote(str(media_format), safe="") +
+        "&url=" + urllib.parse.quote(
+            "https://www.youtube.com/watch?v=" + video_id, safe=""
+        ) +
+        "&apikey=" + urllib.parse.quote(SAVENOW_KEY, safe="")
+    )
+    started = _savenow_json(
+        f"{SAVENOW_BASE}/api/v2/download?{query}",
+        headers=auth_headers,
+        timeout=30,
+    )
+    if not isinstance(started, dict) or not started.get("success") or not started.get("progress_url"):
+        raise UserError((started or {}).get("message") or "SaveNow refused the request")
+
+    progress_url = started["progress_url"]
+    if not isinstance(progress_url, str) or not progress_url.startswith("https://"):
+        raise UserError("SaveNow returned an invalid progress URL")
+
+    for _ in range(120):
+        progress = _savenow_json(progress_url, headers=auth_headers, timeout=15)
+        if isinstance(progress, dict):
+            final_url = (
+                progress.get("download_url") or progress.get("url") or
+                progress.get("downloadUrl") or progress.get("file_url") or
+                progress.get("file") or progress.get("link")
+            )
+            if isinstance(final_url, str) and final_url.startswith("https://"):
+                return {
+                    "url": final_url,
+                    "title": started.get("title") or progress.get("title") or video_id,
+                }
+            text_value = str(progress.get("text") or "").lower()
+            if text_value == "error" or progress.get("success") == 1:
+                raise UserError(progress.get("message") or progress.get("text") or "SaveNow conversion failed")
+        time.sleep(0.7)
+
+    raise UserError("SaveNow conversion timed out")
+
+
+def _try_savenow(video_id: str):
+    """Provide one combined 360p MP4 format when public instances are unavailable."""
+    result = _savenow_download(video_id, "360")
+    return {
+        "id": video_id,
+        "title": result.get("title") or "YouTube Video",
+        "uploader": "YouTube",
+        "thumbnail": None,
+        "duration": None,
+        "formats": [{
+            "format_id": "savenow_360",
+            "url": result["url"],
+            "ext": "mp4",
+            "height": 360,
+            "vcodec": "h264",
+            "acodec": "mp4a",
+            "tbr": 0,
+            "filesize": None,
+            "http_headers": {"User-Agent": YT_UA},
+        }],
+        "http_headers": {"User-Agent": YT_UA},
+    }
+
+
 def _parse_quality_height(label: str) -> int:
     m = re.search(r"(\d{3,4})p", str(label or ""))
     return int(m.group(1)) if m else 0
@@ -644,7 +771,7 @@ def _try_invidious(video_id: str):
 
 def extract_youtube_public(url: str):
     video_id = _yt_video_id(url)
-    info = _try_piped(video_id) or _try_invidious(video_id)
+    info = _try_piped(video_id) or _try_invidious(video_id) or _try_savenow(video_id)
     if not info:
         raise UserError(
             "All public Piped and Invidious instances failed or are temporarily rate-limited. "
@@ -966,9 +1093,13 @@ def download():
             media, headers = post["audio_url"], CDN_HEADERS
         else:
             f = audio_format(post["info"])
-            if not f:
+            if not f and is_youtube(url):
+                resolved = _savenow_download(post["id"], "mp3")
+                media, headers = resolved["url"], {"User-Agent": YT_UA}
+            elif not f:
                 raise UserError("No separate audio track for this video")
-            media, headers = f["url"], format_headers(post, f)
+            else:
+                media, headers = f["url"], format_headers(post, f)
         ext = audio_ext(media)
         return stream_response(media, headers, f"{base}.{ext}",
                                "audio/mpeg" if ext == "mp3" else "audio/mp4")
